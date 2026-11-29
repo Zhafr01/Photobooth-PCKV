@@ -1,11 +1,11 @@
 {
-  "name": "Photobooth Digital PCKV",
-  "short_name": "PCKV Booth",
-  "description": "Photobooth Digital Berbasis Web dengan Filter Kreatif Pengolahan Citra Digital",
+  "name": "Instant Photo — Digital Photobooth",
+  "short_name": "Instant Photo",
+  "description": "Instant Photo — Photobooth Digital Berbasis Web dengan Filter Kreatif dan Bingkai Kustom",
   "start_url": "./",
   "display": "standalone",
-  "background_color": "#FAF7F2",
-  "theme_color": "#E11D48",
+  "background_color": "#FBF5E6",
+  "theme_color": "#FBF5E6",
   "icons": [
     {
       "src": "favicon.svg",
@@ -19,4 +19,3 @@
     }
   ]
 }
-
