@@ -6,6 +6,9 @@ import io
 import base64
 import time
 import uuid
+import threading
+import subprocess
+import os
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -20,7 +23,7 @@ from core import intensity, frequency, arithmetic, morphology
 # ---------------------------------------------------------------------------
 # App setup
 # ---------------------------------------------------------------------------
-app = FastAPI(title="Photobooth PCKV API", version="1.0.0")
+app = FastAPI(title="InstaPhoto API", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -35,7 +38,7 @@ app.add_middleware(
 # Render free tier restarts occasionally, so this is intentionally ephemeral.
 # Max ~50 entries to avoid OOM (each photostrip ~500KB–2MB)
 # ---------------------------------------------------------------------------
-_UPLOAD_STORE: Dict[str, bytes] = {}
+_UPLOAD_STORE: Dict[str, Dict[str, Optional[bytes]]] = {}
 _UPLOAD_MAX = 50
 
 # ---------------------------------------------------------------------------
@@ -260,12 +263,16 @@ def download_photo(key: str, fmt: str = "png"):
         return Response(
             content=entry["gif"],
             media_type="image/gif",
-            headers={"Content-Disposition": f'attachment; filename="pckv-boomerang-{key}.gif"'},
+            headers={"Content-Disposition": f'attachment; filename="instaphoto-boomerang-{key}.gif"'},
         )
+    img_bytes = entry["png"] or b""
+    is_jpeg = img_bytes.startswith(b"\xff\xd8\xff")
+    media_type = "image/jpeg" if is_jpeg else "image/png"
+    ext = "jpg" if is_jpeg else "png"
     return Response(
-        content=entry["png"],
-        media_type="image/png",
-        headers={"Content-Disposition": f'attachment; filename="pckv-photostrip-{key}.png"'},
+        content=img_bytes,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="instaphoto-{key}.{ext}"'},
     )
 
 
@@ -276,3 +283,87 @@ def download_info(key: str):
     if not entry:
         raise HTTPException(status_code=404, detail="Not found")
     return {"has_png": bool(entry.get("png")), "has_gif": bool(entry.get("gif"))}
+
+
+# ---------------------------------------------------------------------------
+# Hybrid DSLR / Sony A6000 Shutter Integration
+# ---------------------------------------------------------------------------
+import subprocess
+import os
+
+@app.get("/api/dslr/status")
+def dslr_status():
+    """Check if a supported DSLR is connected via USB (Sony A6000 or Canon EOS Rebel T5).
+    Uses lsusb ONLY to avoid locking the camera PTP session."""
+    try:
+        ls_res = subprocess.run(["lsusb"], capture_output=True, text=True, timeout=2)
+        stdout = ls_res.stdout
+
+        # Sony A6000 — idVendor:idProduct 054c:094e
+        if "054c:094e" in stdout or "ILCE-6000" in stdout:
+            return {"connected": True, "model": "Sony Alpha-A6000", "brand": "sony"}
+
+        # Canon EOS Rebel T5 / 1200D — idVendor 04a9 (Canon Inc.)
+        # lsusb shows "Canon, Inc." or "Canon" in the description line that also has 04a9
+        if "04a9" in stdout and any(k in stdout for k in ("Canon", "EOS", "1200D", "Rebel")):
+            return {"connected": True, "model": "Canon EOS Rebel T5", "brand": "canon"}
+
+        return {"connected": False, "model": None, "brand": None}
+    except Exception as e:
+        return {"connected": False, "error": str(e)}
+
+
+_dslr_lock = threading.Lock()
+
+@app.post("/api/dslr/capture")
+def dslr_capture():
+    """Trigger DSLR hardware shutter via USB and return the captured photo as base64."""
+    if not _dslr_lock.acquire(blocking=False):
+        return {"success": False, "error": "DSLR sedang sibuk menjepret foto"}
+
+    out_file = f"/tmp/dslr_capture_{int(time.time() * 1000)}.jpg"
+    try:
+        subprocess.run(["killall", "-9", "gvfs-gphoto2-volume-monitor", "gvfsd-gphoto2"], stderr=subprocess.DEVNULL)
+        # Use --wait-event=3s for stability with Canon (mirror slap + AF settle time)
+        cmd = ["gphoto2", "--wait-event=3s", "--capture-image-and-download", "--filename", out_file, "--force-overwrite"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        
+        if res.returncode != 0 or not os.path.exists(out_file):
+            print("DSLR capture failed stderr:", res.stderr)
+            return {
+                "success": False,
+                "error": res.stderr or "Capture failed",
+            }
+        
+        # Read the captured JPEG
+        with Image.open(out_file) as img:
+            # Convert to RGB (in case of RGBA/etc.)
+            rgb_img = img.convert("RGB")
+            
+            # Optional: resize if larger than 2560px on longest side to keep photostrip editor fast & light
+            max_dim = 2560
+            if max(rgb_img.size) > max_dim:
+                scale = max_dim / max(rgb_img.size)
+                new_size = (int(rgb_img.width * scale), int(rgb_img.height * scale))
+                rgb_img = rgb_img.resize(new_size, Image.Resampling.LANCZOS)
+            
+            buf = io.BytesIO()
+            rgb_img.save(buf, format="JPEG", quality=95)
+            b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+        
+        # Clean up temporary file
+        try:
+            os.remove(out_file)
+        except OSError:
+            pass
+            
+        return {"success": True, "image": b64_str}
+    except Exception as e:
+        if os.path.exists(out_file):
+            try:
+                os.remove(out_file)
+            except OSError:
+                pass
+        return {"success": False, "error": str(e)}
+    finally:
+        _dslr_lock.release()

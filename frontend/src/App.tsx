@@ -17,7 +17,7 @@ export default function App() {
   const isDownload = location.pathname.includes("/download");
 
   return (
-    <div className="min-h-screen bg-[#FAF7F2]">
+    <div className="min-h-screen paper-grid text-[#18181B]">
       {!isRemote && !isDownload && <Navbar />}
       <div className={isRemote || isDownload ? "" : "pt-14"}>
         <AnimatePresence mode="wait">

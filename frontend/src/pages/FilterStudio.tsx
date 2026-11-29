@@ -158,13 +158,18 @@ export default function FilterStudio() {
     }
   };
 
-  // Before/after divider drag
-  const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    if (!dragging || !containerRef.current) return;
+  // Before/after divider drag (supports both mouse & mobile touch via Pointer Events)
+  const updateDividerFromClientX = useCallback((clientX: number) => {
+    if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
+    const x = (clientX - rect.left) / rect.width;
     setDividerX(Math.max(0.05, Math.min(0.95, x)));
-  }, [dragging]);
+  }, []);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent) => {
+    if (!dragging) return;
+    updateDividerFromClientX(e.clientX);
+  }, [dragging, updateDividerFromClientX]);
 
   const filteredByCategory = FILTERS.filter((f) => f.category === category);
 
@@ -178,10 +183,10 @@ export default function FilterStudio() {
 
   if (!currentPhoto) {
     return (
-      <div className="min-h-[calc(100vh-56px)] flex items-center justify-center">
-        <div className="text-center">
-          <p className="text-gray-500 mb-4">Belum ada foto. Ambil foto dulu!</p>
-          <button onClick={() => navigate("/camera")} className="px-6 py-3 bg-rose-600 text-white rounded-xl hover:bg-rose-700 transition-colors font-medium">
+      <div className="min-h-[calc(100dvh-56px)] paper-grid flex items-center justify-center px-4">
+        <div className="studio-card rounded-2xl p-6 text-center max-w-sm">
+          <p className="text-[#18181B] font-bold mb-4">Belum ada foto. Ambil foto dulu!</p>
+          <button onClick={() => navigate("/camera")} className="btn-tactile px-6 py-3 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full font-extrabold text-sm">
             Ke Kamera
           </button>
         </div>
@@ -194,35 +199,37 @@ export default function FilterStudio() {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="min-h-[calc(100vh-56px)] flex bg-gray-100"
+      className="min-h-[calc(100dvh-56px)] flex flex-col lg:flex-row paper-grid text-[#18181B]"
     >
-      {/* Left sidebar - filter list */}
-      <div className="w-56 bg-white border-r border-gray-200 flex flex-col overflow-y-auto">
-        <div className="p-3 border-b border-gray-100 flex items-center justify-between gap-2">
-          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider">Filter</p>
+      {/* Filter list sidebar (below preview on mobile, left on desktop) */}
+      <div className="order-2 lg:order-1 w-full lg:w-64 bg-[#FFFDF7] border-t-2 lg:border-t-0 lg:border-r-2 border-[#18181B] flex flex-col lg:max-h-[calc(100dvh-56px)]">
+        <div className="p-3 border-b-2 border-[#18181B] bg-[#F7E9C6] flex items-center justify-between gap-2">
+          <p className="text-xs font-black text-[#18181B] uppercase tracking-wider">Filter</p>
           {/* Backend status badge */}
-          <span className={`text-[10px] font-mono px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+          <span className={`text-[10px] font-mono-tech font-bold px-2 py-0.5 rounded-full border border-[#18181B] flex items-center gap-1 ${
             backendStatus === "online"
-              ? "bg-green-50 text-green-600 border-green-200"
+              ? "bg-[#169C5B] text-white"
               : backendStatus === "offline"
-              ? "bg-red-50 text-red-500 border-red-200"
-              : "bg-yellow-50 text-yellow-600 border-yellow-200"
+              ? "bg-[#F59E0B] text-[#18181B]"
+              : "bg-[#FFFDF7] text-[#18181B]"
           }`}>
             <span className={`w-1.5 h-1.5 rounded-full inline-block ${
-              backendStatus === "online" ? "bg-green-500" :
-              backendStatus === "offline" ? "bg-red-400" : "bg-yellow-400 animate-pulse"
+              backendStatus === "online" ? "bg-white" :
+              backendStatus === "offline" ? "bg-[#18181B]" : "bg-[#1A75D2] animate-pulse"
             }`} />
-            {backendStatus === "online" ? "API ✓" : backendStatus === "offline" ? "Client-side" : "Ping..."}
+            {backendStatus === "online" ? "API ✓" : backendStatus === "offline" ? "Lokal" : "Ping..."}
           </span>
         </div>
         {/* Category tabs */}
-        <div className="flex border-b border-gray-100">
+        <div className="flex border-b-2 border-[#18181B] bg-[#FBF5E6] p-1 gap-1">
           {categoryTabs.map((tab) => (
             <button
               key={tab.id}
               onClick={() => setCategory(tab.id)}
-              className={`flex-1 py-2 text-xs font-medium transition-colors ${
-                category === tab.id ? "bg-rose-50 text-rose-600 border-b-2 border-rose-600 font-semibold" : "text-gray-500 hover:text-gray-700"
+              className={`flex-1 py-1.5 rounded-full text-xs font-bold transition-all border ${
+                category === tab.id
+                  ? "bg-[#F59E0B] text-[#18181B] border-[#18181B] shadow-[1.5px_1.5px_0_#18181B]"
+                  : "border-transparent text-[#52525B] hover:text-[#18181B]"
               }`}
               title={tab.label}
             >
@@ -230,7 +237,7 @@ export default function FilterStudio() {
             </button>
           ))}
         </div>
-        <div className="p-2 grid grid-cols-2 gap-2 overflow-y-auto">
+        <div className="p-2.5 grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-2 gap-2 max-h-56 lg:max-h-none overflow-y-auto">
           {filteredByCategory.map((f) => (
             <FilterCard
               key={f.id}
@@ -242,89 +249,94 @@ export default function FilterStudio() {
         </div>
       </div>
 
-      {/* Center - before/after canvas */}
-      <div className="flex-1 flex flex-col items-center justify-center p-4 bg-gray-900 relative">
+      {/* Center - before/after canvas (first on mobile) */}
+      <div className="order-1 lg:order-2 flex-1 flex flex-col items-center justify-center p-3 sm:p-5 relative">
         {/* Quick jump to Photostrip Editor & Frames */}
-        <div className="w-full max-w-xl flex items-center justify-between mb-3 bg-white/10 backdrop-blur-sm px-4 py-2 rounded-2xl border border-white/10">
-          <span className="text-xs text-gray-300 font-medium">Filter Efek Citra Digital (DIP)</span>
+        <div className="w-full max-w-xl flex flex-wrap items-center justify-between gap-2 mb-3 bg-[#FFFDF7] px-3.5 sm:px-4 py-2 rounded-full border-2 border-[#18181B] shadow-[3px_3px_0_#18181B]">
+          <span className="text-xs text-[#18181B] font-extrabold">Filter Pengolahan Citra</span>
           <button
             onClick={handleApplyAndNavigate}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95"
+            className="btn-tactile-sm flex items-center gap-1.5 px-3.5 py-1.5 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full text-xs font-extrabold"
           >
-            Pilih Bingkai & Stiker (Photostrip) <ArrowRight size={14} />
+            Pilih Bingkai <ArrowRight size={14} />
           </button>
         </div>
 
         {/* Photo navigator */}
         {state.capturedPhotos.length > 1 && (
           <div className="flex items-center gap-2 mb-3">
-            <button onClick={() => setPhotoIndex(Math.max(0, photoIndex - 1))} disabled={photoIndex === 0} className="p-1 rounded bg-gray-700 text-white disabled:opacity-40"><ChevronLeft size={16} /></button>
-            <span className="text-white text-sm">{photoIndex + 1} / {state.capturedPhotos.length}</span>
-            <button onClick={() => setPhotoIndex(Math.min(state.capturedPhotos.length - 1, photoIndex + 1))} disabled={photoIndex === state.capturedPhotos.length - 1} className="p-1 rounded bg-gray-700 text-white disabled:opacity-40"><ChevronRight size={16} /></button>
+            <button onClick={() => setPhotoIndex(Math.max(0, photoIndex - 1))} disabled={photoIndex === 0} className="btn-tactile-sm p-1.5 rounded-full bg-[#FFFDF7] text-[#18181B] disabled:opacity-40"><ChevronLeft size={16} /></button>
+            <span className="text-[#18181B] font-mono-tech font-bold text-xs px-2.5 py-1 bg-[#FFFDF7] border-2 border-[#18181B] rounded-full">{photoIndex + 1} / {state.capturedPhotos.length}</span>
+            <button onClick={() => setPhotoIndex(Math.min(state.capturedPhotos.length - 1, photoIndex + 1))} disabled={photoIndex === state.capturedPhotos.length - 1} className="btn-tactile-sm p-1.5 rounded-full bg-[#FFFDF7] text-[#18181B] disabled:opacity-40"><ChevronRight size={16} /></button>
           </div>
         )}
 
         <div
           ref={containerRef}
-          className="relative max-w-xl w-full select-none cursor-col-resize"
-          onMouseMove={handleMouseMove}
-          onMouseUp={() => setDragging(false)}
-          onMouseLeave={() => setDragging(false)}
+          className="relative max-w-xl w-full select-none cursor-col-resize bg-[#121215] rounded-2xl border-2 border-[#18181B] shadow-[4px_4px_0_#18181B] overflow-hidden"
+          style={{ touchAction: "none" }}
+          onPointerDown={(e) => {
+            setDragging(true);
+            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+            updateDividerFromClientX(e.clientX);
+          }}
+          onPointerMove={handlePointerMove}
+          onPointerUp={() => setDragging(false)}
+          onPointerCancel={() => setDragging(false)}
         >
           {/* Original */}
           {originalImage && (
             <img
               src={`data:image/png;base64,${originalImage}`}
               alt="Original"
-              className="w-full rounded-xl block"
+              className="w-full max-h-[45dvh] lg:max-h-[65vh] object-contain block mx-auto"
             />
           )}
           {/* Filtered overlay */}
           {filteredImage && (
             <div
-              className="absolute top-0 left-0 h-full overflow-hidden rounded-xl"
+              className="absolute top-0 left-0 h-full overflow-hidden pointer-events-none"
               style={{ width: `${dividerX * 100}%` }}
             >
               <img
                 src={`data:image/png;base64,${filteredImage}`}
                 alt="Filtered"
-                className="w-full h-full object-cover rounded-xl"
+                className="w-full h-full object-contain"
                 style={{ width: `${100 / dividerX}%`, maxWidth: "none" }}
               />
             </div>
           )}
           {/* Divider handle */}
           <div
-            className="absolute top-0 bottom-0 w-1 bg-white shadow-lg cursor-col-resize flex items-center justify-center"
+            className="absolute top-0 bottom-0 w-1 bg-[#F59E0B] shadow-lg cursor-col-resize flex items-center justify-center pointer-events-none"
             style={{ left: `calc(${dividerX * 100}% - 2px)` }}
-            onMouseDown={() => setDragging(true)}
           >
-            <div className="w-6 h-6 bg-white rounded-full shadow flex items-center justify-center">
-              <GripVertical size={12} className="text-gray-400" />
+            <div className="w-7 h-7 bg-[#FFFDF7] border-2 border-[#18181B] rounded-full shadow flex items-center justify-center">
+              <GripVertical size={13} className="text-[#18181B]" />
             </div>
           </div>
           {/* Labels */}
-          <div className="absolute top-2 left-2 bg-black/60 text-white text-xs px-2 py-0.5 rounded">Filtered</div>
-          <div className="absolute top-2 right-2 bg-black/60 text-white text-xs px-2 py-0.5 rounded">Original</div>
+          <div className="absolute top-2 left-2 bg-[#FFFDF7] border border-[#18181B] text-[#18181B] font-bold text-[10px] px-2 py-0.5 rounded-full pointer-events-none">Sesudah</div>
+          <div className="absolute top-2 right-2 bg-[#FFFDF7] border border-[#18181B] text-[#18181B] font-bold text-[10px] px-2 py-0.5 rounded-full pointer-events-none">Asli</div>
           {/* Loading spinner */}
           {loading && (
-            <div className="absolute top-2 right-2 bg-black/70 rounded-full p-1.5">
-              <Loader size={14} className="text-white animate-spin" />
+            <div className="absolute top-2 right-14 bg-[#18181B] rounded-full p-1.5">
+              <Loader size={14} className="text-[#F59E0B] animate-spin" />
             </div>
           )}
         </div>
 
-        <div className="flex gap-2 mt-4">
+        <div className="flex flex-wrap justify-center gap-2 mt-4">
           <button
             onClick={() => { setSelectedFilterId(null); setFilteredImage(originalImage); setFilterChain([]); }}
-            className="flex items-center gap-1.5 px-4 py-2 bg-gray-700 text-white rounded-xl text-sm hover:bg-gray-600"
+            className="btn-tactile-sm flex items-center gap-1.5 px-4 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-full text-xs sm:text-sm font-bold"
           >
             <RotateCcw size={14} /> Reset
           </button>
           {selectedFilterId && (
             <button
               onClick={handleAddToChain}
-              className="px-4 py-2 bg-rose-600 text-white rounded-xl text-sm hover:bg-rose-700 transition-colors font-medium"
+              className="btn-tactile-sm px-4 py-2 bg-[#1A75D2] hover:bg-[#155EB0] text-white rounded-full text-xs sm:text-sm font-bold"
             >
               + Tambah ke Chain
             </button>
@@ -332,7 +344,7 @@ export default function FilterStudio() {
           <button
             onClick={handleApplyAndNavigate}
             disabled={loading}
-            className="flex items-center gap-1.5 px-4 py-2 bg-green-600 text-white rounded-xl text-sm hover:bg-green-700 disabled:opacity-60 font-medium"
+            className="btn-tactile-sm flex items-center gap-1.5 px-5 py-2 bg-[#169C5B] hover:bg-[#12824B] text-white rounded-full text-xs sm:text-sm disabled:opacity-60 font-extrabold"
           >
             {loading ? (
               <><Loader size={14} className="animate-spin" /> Memproses Filter...</>
@@ -344,10 +356,10 @@ export default function FilterStudio() {
       </div>
 
       {/* Right sidebar - params + chain + analysis */}
-      <div className="w-72 bg-white border-l border-gray-200 flex flex-col overflow-y-auto">
+      <div className="order-3 w-full lg:w-72 bg-[#FFFDF7] border-t-2 lg:border-t-0 lg:border-l-2 border-[#18181B] flex flex-col lg:max-h-[calc(100dvh-56px)] lg:overflow-y-auto">
         {/* Parameter panel */}
-        <div className="p-3 border-b border-gray-100">
-          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+        <div className="p-3.5 border-b-2 border-[#18181B]">
+          <p className="text-xs font-extrabold text-[#18181B] uppercase tracking-wider mb-2">
             {selectedFilter ? selectedFilter.name : "Parameter"}
           </p>
           {selectedFilter && selectedFilter.params.length > 0 ? (
@@ -362,25 +374,25 @@ export default function FilterStudio() {
               ))}
             </div>
           ) : (
-            <p className="text-xs text-gray-400 italic">
+            <p className="text-xs text-[#52525B] italic">
               {selectedFilter ? "Filter ini tidak memiliki parameter" : "Pilih filter untuk melihat parameter"}
             </p>
           )}
         </div>
 
         {/* Filter chain */}
-        <div className="p-3 border-b border-gray-100">
-          <p className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">Filter Chain</p>
+        <div className="p-3.5 border-b-2 border-[#18181B]">
+          <p className="text-xs font-extrabold text-[#18181B] uppercase tracking-wider mb-2">Filter Chain</p>
           {filterChain.length === 0 ? (
-            <p className="text-xs text-gray-400 italic">Chain kosong — tambahkan filter</p>
+            <p className="text-xs text-[#52525B] italic">Chain kosong — tambahkan filter</p>
           ) : (
             <div className="flex flex-col gap-1.5">
               {filterChain.map((f) => (
-                <div key={f.id} className="flex items-center gap-2 bg-gray-50 rounded-lg px-2 py-1.5">
-                  <GripVertical size={12} className="text-gray-400" />
-                  <span className="flex-1 text-xs font-medium text-gray-700 truncate">{f.filterType}</span>
-                  <button onClick={() => handleRemoveChain(f.id)} className="text-red-400 hover:text-red-600">
-                    <Trash2 size={12} />
+                <div key={f.id} className="flex items-center gap-2 bg-[#FBF5E6] border-2 border-[#18181B] rounded-xl px-2.5 py-1.5">
+                  <GripVertical size={12} className="text-[#52525B]" />
+                  <span className="flex-1 text-xs font-bold text-[#18181B] truncate">{f.filterType}</span>
+                  <button onClick={() => handleRemoveChain(f.id)} className="text-[#DF2B23] hover:scale-110 transition-transform">
+                    <Trash2 size={13} />
                   </button>
                 </div>
               ))}
@@ -389,10 +401,10 @@ export default function FilterStudio() {
         </div>
 
         {/* Analysis panel */}
-        <div className="p-3">
+        <div className="p-3.5">
           <button
             onClick={() => setShowAnalysis(!showAnalysis)}
-            className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2 flex items-center gap-1"
+            className="text-xs font-extrabold text-[#18181B] uppercase tracking-wider mb-2 flex items-center gap-1"
           >
             Analisis {showAnalysis ? "▲" : "▼"}
           </button>
@@ -400,12 +412,12 @@ export default function FilterStudio() {
             <div className="flex flex-col gap-3">
               {histData && (
                 <div>
-                  <p className="text-xs text-gray-500 mb-1">Histogram (Filtered)</p>
-                  <div className="flex items-end gap-px h-16 bg-gray-50 rounded px-1">
+                  <p className="text-xs text-[#52525B] font-semibold mb-1">Histogram (Filtered)</p>
+                  <div className="flex items-end gap-px h-16 bg-[#FBF5E6] border-2 border-[#18181B] rounded-lg px-1 py-1">
                     {histData.filtered.filter((_, i) => i % 4 === 0).map((v, i) => (
                       <div
                         key={i}
-                        className="flex-1 bg-rose-400 rounded-sm"
+                        className="flex-1 bg-[#1A75D2] rounded-xs"
                         style={{ height: `${(v / Math.max(...histData.filtered)) * 100}%` }}
                       />
                     ))}
@@ -414,16 +426,16 @@ export default function FilterStudio() {
               )}
               {spectrumImage && (
                 <div>
-                  <p className="text-xs text-gray-500 mb-1">Spectrum Fourier 2D</p>
+                  <p className="text-xs text-[#52525B] font-semibold mb-1">Spectrum Fourier 2D</p>
                   <img
                     src={`data:image/png;base64,${spectrumImage}`}
                     alt="Spectrum"
-                    className="w-full rounded"
+                    className="w-full rounded-lg border-2 border-[#18181B]"
                   />
                 </div>
               )}
               {!histData && !spectrumImage && (
-                <p className="text-xs text-gray-400 italic">Pilih filter untuk melihat analisis</p>
+                <p className="text-xs text-[#52525B] italic">Pilih filter untuk melihat analisis</p>
               )}
             </div>
           )}

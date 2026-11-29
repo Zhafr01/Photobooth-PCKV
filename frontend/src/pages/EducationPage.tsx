@@ -82,11 +82,11 @@ const filters: FilterDoc[] = [
 ];
 
 const chapterColors: Record<number, string> = {
-  2: "bg-green-100 text-green-700",
-  3: "bg-red-100 text-red-700",
-  4: "bg-blue-100 text-blue-700",
-  9: "bg-purple-100 text-purple-700",
-  10: "bg-purple-100 text-purple-700",
+  2: "bg-[#169C5B] text-white",
+  3: "bg-[#DF2B23] text-white",
+  4: "bg-[#1A75D2] text-white",
+  9: "bg-[#F59E0B] text-[#18181B]",
+  10: "bg-[#F59E0B] text-[#18181B]",
 };
 
 export default function EducationPage() {
@@ -100,15 +100,15 @@ export default function EducationPage() {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="min-h-[calc(100vh-56px)] bg-[#FAF7F2] p-6"
+      className="min-h-[calc(100dvh-56px)] paper-grid text-[#18181B] p-4 sm:p-6"
     >
       <div className="max-w-5xl mx-auto">
         <div className="text-center mb-8">
-          <h1 className="text-3xl font-bold text-gray-900 font-serif">
+          <h1 className="text-3xl font-black text-[#18181B]">
             Behind the Filter
           </h1>
-          <p className="text-gray-500 text-sm mt-1">
-            Setiap filter dibangun dari rumus matematika Gonzalez & Woods — Digital Image Processing
+          <p className="text-[#52525B] text-sm font-medium mt-1">
+            Setiap filter dibangun dari rumus matematika Gonzalez &amp; Woods — Digital Image Processing
           </p>
         </div>
 
@@ -118,10 +118,10 @@ export default function EducationPage() {
             <button
               key={cat}
               onClick={() => setActiveCategory(cat)}
-              className={`px-4 py-1.5 rounded-full text-sm font-medium transition-all ${
+              className={`btn-tactile-sm px-4 py-1.5 rounded-full text-xs sm:text-sm font-bold ${
                 activeCategory === cat
-                  ? "bg-rose-600 text-white shadow-sm"
-                  : "bg-white border border-gray-300 text-gray-700 hover:border-rose-600"
+                  ? "bg-[#F59E0B] text-[#18181B]"
+                  : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
               }`}
             >
               {cat === "all" ? "Semua Filter" : cat}
@@ -134,35 +134,35 @@ export default function EducationPage() {
           {filtered.map((f, i) => (
             <motion.div
               key={f.id}
-              initial={{ opacity: 0, y: 20 }}
+              initial={{ opacity: 0, y: 16 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: i * 0.05 }}
-              className="bg-white rounded-2xl shadow p-5 border border-pink-50 hover:shadow-md transition-shadow"
+              transition={{ delay: i * 0.04 }}
+              className="studio-card rounded-2xl p-5"
             >
-              <div className="flex items-start justify-between mb-3">
+              <div className="flex items-start justify-between mb-3 gap-2">
                 <div>
-                  <h3 className="font-bold text-gray-800 text-base">{f.name}</h3>
-                  <span className="text-xs text-gray-500">{f.category}</span>
+                  <h3 className="font-extrabold text-[#18181B] text-base">{f.name}</h3>
+                  <span className="text-xs font-semibold text-[#52525B]">{f.category}</span>
                 </div>
-                <span className={`text-xs px-2 py-1 rounded-full font-semibold ${chapterColors[f.chapterNum]}`}>
+                <span className={`text-xs px-2.5 py-0.5 rounded-full border border-[#18181B] font-extrabold shrink-0 ${chapterColors[f.chapterNum]}`}>
                   {f.chapter}
                 </span>
               </div>
 
               {/* Formula */}
-              <div className="bg-gray-50 rounded-xl px-4 py-3 mb-3 font-mono text-sm text-gray-700 overflow-x-auto">
+              <div className="bg-[#FBF5E6] border-2 border-[#18181B] rounded-xl px-4 py-3 mb-3 font-mono-tech font-semibold text-sm text-[#18181B] overflow-x-auto">
                 {f.formula}
               </div>
 
               {/* Description */}
-              <p className="text-sm text-gray-600 leading-relaxed">{f.description}</p>
+              <p className="text-sm text-[#52525B] leading-relaxed font-medium">{f.description}</p>
             </motion.div>
           ))}
         </div>
 
         {/* Reference note */}
-        <div className="mt-8 text-center text-xs text-gray-400">
-          Referensi: R.C. Gonzalez & R.E. Woods, <em>Digital Image Processing</em>, 3rd Edition. Pearson, 2008.
+        <div className="mt-8 text-center text-xs text-[#52525B] font-medium">
+          Referensi: R.C. Gonzalez &amp; R.E. Woods, <em>Digital Image Processing</em>, 3rd Edition. Pearson, 2008.
         </div>
       </div>
     </motion.div>

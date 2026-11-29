@@ -5,17 +5,24 @@ import {
   Camera, FlipHorizontal, ArrowRight, RotateCcw,
   Upload, SlidersHorizontal, X, Layers, Clock, Video,
   Smartphone, CheckCircle2, Zap, Maximize, Minimize, RotateCw,
-  RefreshCw, Scan, Usb, Frame, Sparkles, ChevronDown, Check
+  RefreshCw, Scan, Usb, Frame, Sparkles, ChevronDown, Check, Loader2,
+  QrCode, Plus
 } from "lucide-react";
 import QRCode from "qrcode";
 import Peer, { type DataConnection } from "peerjs";
 import { usePhotobooth } from "../store/photoboothStore";
 import { faceTracker, type FaceBox } from "../services/faceTracker";
-import { FRAME_THEMES, type FrameTheme } from "../constants/frameThemes";
+import { FRAME_THEMES, resolveThemeImageUrl, type FrameTheme } from "../constants/frameThemes";
+import { checkDslrStatus, captureDslrPhoto } from "../services/api";
+import QrDownloadModal from "../components/QrDownloadModal";
+import CustomFrameModal from "../components/CustomFrameModal";
 
-type LiveFilter =
-  | "normal" | "bw" | "vintage" | "dreamy" | "vignette"
-  | "face_blur_bg" | "face_soft_blur" | "face_beauty" | "face_funny" | "face_spotlight";
+// Color/screen overlay filter — applied independently on top of AI face filter
+type ColorFilter = "normal" | "bw" | "vintage" | "dreamy" | "vignette";
+// Face AI filter — requires MediaPipe face tracking
+type FaceFilter = "none" | "face_blur_bg" | "face_soft_blur" | "face_beauty" | "face_funny" | "face_spotlight";
+// Legacy combined type (kept for applyLiveFilter signature compatibility)
+type LiveFilter = ColorFilter | Exclude<FaceFilter, "none">;
 type Mode = "single" | "burst3" | "burst4" | "quick";
 
 const FACE_FILTERS: LiveFilter[] = ["face_blur_bg", "face_soft_blur", "face_beauty", "face_funny", "face_spotlight"];
@@ -267,19 +274,6 @@ function applyLiveFilter(
   ctx.putImageData(imgData, 0, 0);
 }
 
-const LIVE_FILTERS: { id: LiveFilter; label: string; emoji: string }[] = [
-  { id: "normal",         label: "Normal",     emoji: "○" },
-  { id: "bw",             label: "B&W",        emoji: "◑" },
-  { id: "vintage",        label: "Vintage",    emoji: "🎞" },
-  { id: "dreamy",         label: "Dreamy",     emoji: "🌸" },
-  { id: "vignette",       label: "Vignette",   emoji: "◉" },
-  { id: "face_spotlight", label: "Spotlight",  emoji: "🔦" },
-  { id: "face_blur_bg",   label: "Blur BG",    emoji: "🫧" },
-  { id: "face_beauty",    label: "Beauty",     emoji: "✨" },
-  { id: "face_soft_blur", label: "Soft Blur",  emoji: "🌫" },
-  { id: "face_funny",     label: "Funny",      emoji: "🤡" },
-];
-
 const COUNTDOWN_OPTIONS = [3, 5, 10];
 
 export default function CameraPage() {
@@ -290,6 +284,7 @@ export default function CameraPage() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const liveRenderCanvasRef = useRef<HTMLCanvasElement>(null); // live face filter preview
+  const viewportContainerRef = useRef<HTMLDivElement>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -301,6 +296,7 @@ export default function CameraPage() {
   // Mutable refs so the RAF loop always reads latest values without stale closure
   const isMirroredRef = useRef(true);
   const liveFilterRef = useRef<LiveFilter>("normal");
+  const colorFilterRef = useRef<ColorFilter>("normal");
 
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
@@ -320,18 +316,26 @@ export default function CameraPage() {
   const [showPhoneModal, setShowPhoneModal] = useState(false);
   const [phoneQrUrl, setPhoneQrUrl] = useState<string>("");
 
+  const allFrameThemes = [...state.customFrames, ...FRAME_THEMES];
+
   // Frame theme on camera
   const [showFrameDrawer, setShowFrameDrawer] = useState(false);
+  const [showCustomFrameModal, setShowCustomFrameModal] = useState(false);
+  const [showQrModal, setShowQrModal] = useState(false);
+  const [qrInitialIndex, setQrInitialIndex] = useState(0);
   const [selectedFrameTheme, setSelectedFrameTheme] = useState<FrameTheme>(() => {
+    const combined = [...state.customFrames, ...FRAME_THEMES];
     if (state.photostripFrame?.themeId) {
-      const byId = FRAME_THEMES.find((f) => f.id === state.photostripFrame.themeId);
+      const byId = combined.find((f) => f.id === state.photostripFrame.themeId);
       if (byId) return byId;
     }
-    const found = FRAME_THEMES.find((f) => f.color.toLowerCase() === state.photostripFrame.color.toLowerCase());
+    const found = combined.find((f) => f.color.toLowerCase() === state.photostripFrame.color.toLowerCase());
     return found || FRAME_THEMES[0];
   });
 
   const [liveFilter, setLiveFilter] = useState<LiveFilter>("normal");
+  const [colorFilter, setColorFilter] = useState<ColorFilter>("normal");
+  const [faceFilter, setFaceFilter] = useState<FaceFilter>("none");
   const [blurStrength, setBlurStrength] = useState(6); // 1–20, default 6
   const blurStrengthRef = useRef(6);
   const [mode, setMode] = useState<Mode>("burst4");
@@ -352,14 +356,49 @@ export default function CameraPage() {
   const [faceTrackerReady, setFaceTrackerReady] = useState(false);
   const [faceTrackerLoading, setFaceTrackerLoading] = useState(false);
 
+  // Hybrid DSLR Mode (Sony A6000 hardware shutter trigger via USB)
+  const [dslrConnected, setDslrConnected] = useState(false);
+  const [dslrModel, setDslrModel] = useState<string>("");
+  const [hybridMode, setHybridMode] = useState(true); // default true when camera connected
+  const [isCapturingDslr, setIsCapturingDslr] = useState(false);
+
+  // Periodic polling for DSLR USB connection
+  useEffect(() => {
+    let mounted = true;
+    const pollDslr = async () => {
+      try {
+        const res = await checkDslrStatus();
+        if (!mounted) return;
+        setDslrConnected(res.connected);
+        if (res.model) setDslrModel(res.model);
+      } catch {
+        if (mounted) setDslrConnected(false);
+      }
+    };
+    pollDslr();
+    const interval = setInterval(pollDslr, 6000);
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, []);
+
   const targetCount = mode === "single" ? 1 : mode === "burst3" ? 3 : 4;
 
-  // Face tracker auto-activates when any face filter selected OR manual overlay ON
-  const needsFaceTracker = FACE_FILTERS.includes(liveFilter) || showFaceOverlay;
+  // Face tracker auto-activates when AI face filter selected OR manual overlay ON
+  const needsFaceTracker = faceFilter !== "none" || showFaceOverlay;
+
+  // Combined liveFilter = faceFilter (if active) or colorFilter (for applyLiveFilter compat)
+  // liveFilter state kept in sync for capture logic
+  useEffect(() => {
+    const combined: LiveFilter = faceFilter !== "none" ? (faceFilter as LiveFilter) : colorFilter;
+    setLiveFilter(combined);
+    liveFilterRef.current = combined;
+    colorFilterRef.current = colorFilter;
+  }, [faceFilter, colorFilter]);
 
   // Keep mutable refs in sync with state (avoid stale closures in RAF)
   useEffect(() => { isMirroredRef.current = isMirrored; }, [isMirrored]);
-  useEffect(() => { liveFilterRef.current = liveFilter; }, [liveFilter]);
   useEffect(() => { blurStrengthRef.current = blurStrength; }, [blurStrength]);
   useEffect(() => { retakeIndexRef.current = retakeIndex; }, [retakeIndex]);
 
@@ -439,11 +478,22 @@ export default function CameraPage() {
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
 
+    // Apply color/screen filter as CSS filter on the canvas element so it stacks on top of face filter
+    const cf = colorFilterRef.current;
+    const cssColorFilter =
+      cf === "bw"      ? "grayscale(100%) contrast(110%)"
+      : cf === "vintage" ? "sepia(60%) contrast(115%) brightness(95%)"
+      : cf === "dreamy"  ? "brightness(110%) saturate(125%) contrast(95%)"
+      : "none";
+    // Apply to canvas element directly — this overlays color filter on top of AI face render
+    canvas.style.filter = cssColorFilter;
+
     // Draw full video frame 1:1 into canvas (CSS objectFit handles cover/contain positioning)
     ctx.drawImage(video, 0, 0, dw, dh);
 
     const currentFilter = liveFilterRef.current;
-    if (currentFilter === "normal") return;
+    // If only color filter active (no face filter), nothing more to do — CSS handles it
+    if (!FACE_FILTERS.includes(currentFilter)) return;
 
     // Map faceBoxes directly: video pixel coords → canvas coords
     const scaleX = dw / vw;
@@ -507,7 +557,7 @@ export default function CameraPage() {
       return;
     }
 
-    // Apply other pixel filters (bw, vintage, dreamy, vignette, face filters)
+    // Apply other pixel filters (face filters)
     applyLiveFilter(ctx, dw, dh, currentFilter, scaledBoxes, blurStrengthRef.current);
   }, []);
 
@@ -652,19 +702,36 @@ export default function CameraPage() {
       localStreamRef.current = null;
     }
 
+    const isMobilePortrait =
+      typeof window !== "undefined" && window.innerHeight > window.innerWidth && window.innerWidth < 768;
+
     const videoConstraints: MediaTrackConstraints = deviceIdToUse
-      ? {
-          deviceId: { exact: deviceIdToUse },
-          width: { ideal: 3840, min: 1280 },
-          height: { ideal: 2160, min: 720 },
-          frameRate: { ideal: 60, min: 30 },
-        }
-      : {
-          facingMode: "user",
-          width: { ideal: 3840, min: 1280 },
-          height: { ideal: 2160, min: 720 },
-          frameRate: { ideal: 60, min: 30 },
-        };
+      ? isMobilePortrait
+        ? {
+            deviceId: { exact: deviceIdToUse },
+            width: { ideal: 1080 },
+            height: { ideal: 1440 },
+            frameRate: { ideal: 30 },
+          }
+        : {
+            deviceId: { exact: deviceIdToUse },
+            width: { ideal: 3840, min: 1280 },
+            height: { ideal: 2160, min: 720 },
+            frameRate: { ideal: 60, min: 30 },
+          }
+      : isMobilePortrait
+        ? {
+            facingMode: "user",
+            width: { ideal: 1080 },
+            height: { ideal: 1440 },
+            frameRate: { ideal: 30 },
+          }
+        : {
+            facingMode: "user",
+            width: { ideal: 3840, min: 1280 },
+            height: { ideal: 2160, min: 720 },
+            frameRate: { ideal: 60, min: 30 },
+          };
 
     const tryGetStream = async (constraints: MediaStreamConstraints): Promise<MediaStream> => {
       return navigator.mediaDevices.getUserMedia(constraints);
@@ -675,11 +742,13 @@ export default function CameraPage() {
       try {
         stream = await tryGetStream({ video: videoConstraints, audio: false });
       } catch {
-        console.warn("4K constraints failed, falling back to HD...");
+        console.warn("Primary camera constraints failed, falling back...");
+        const fallbackW = isMobilePortrait ? 720 : 1920;
+        const fallbackH = isMobilePortrait ? 1280 : 1080;
         stream = await tryGetStream({
           video: deviceIdToUse
-            ? { deviceId: { exact: deviceIdToUse }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-            : { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } },
+            ? { deviceId: { exact: deviceIdToUse }, width: { ideal: fallbackW }, height: { ideal: fallbackH } }
+            : { facingMode: "user", width: { ideal: fallbackW }, height: { ideal: fallbackH } },
           audio: false,
         });
       }
@@ -854,6 +923,12 @@ export default function CameraPage() {
     setPhoneConnected(false);
     setSelectedDeviceId(deviceId);
     localStorage.setItem("pckv_camera_device_id", deviceId);
+    const chosenLabel = devices.find((d) => d.deviceId === deviceId)?.label || "";
+    if (/back|rear|environment/i.test(chosenLabel)) {
+      setIsMirrored(false);
+    } else if (/front|user|selfie/i.test(chosenLabel)) {
+      setIsMirrored(true);
+    }
   };
 
   // Flip front/back camera (works for phone remote stream, multi-device switcher, or facingMode)
@@ -910,90 +985,115 @@ export default function CameraPage() {
     }
   }, [phoneConnected, devices, selectedDeviceId]);
 
-  /* ── 5. Capture Photo ── */
-  const capturePhoto = useCallback(() => {
+  /* ── Shared WYSIWYG Frame Capture Helper (matches mobile/desktop cover viewport) ── */
+  const captureCurrentFrameBase64 = useCallback((): string | null => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas) return;
+    if (!video || !canvas) return null;
 
     const rawW = video.videoWidth || 1920;
     const rawH = video.videoHeight || 1080;
-
     const isSideways = rotation % 180 !== 0;
-    const outW = isSideways ? rawH : rawW;
-    const outH = isSideways ? rawW : rawH;
+    const rotW = isSideways ? rawH : rawW;
+    const rotH = isSideways ? rawW : rawH;
 
-    // For face filters: capture from liveRenderCanvas (already has correct cover-crop + filter)
-    // then scale up to full resolution. This guarantees filter matches preview exactly.
-    const isFaceFilter = FACE_FILTERS.includes(liveFilter);
-    const liveCanvas = liveRenderCanvasRef.current;
-    if (isFaceFilter && liveCanvas && liveCanvas.width > 0) {
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-
-      ctx.save();
-      ctx.translate(outW / 2, outH / 2);
-      if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-      if (isMirrored) ctx.scale(-1, 1);
-      ctx.drawImage(liveCanvas, -rawW / 2, -rawH / 2, rawW, rawH);
-      ctx.restore();
-
-      const b64 = canvas.toDataURL("image/png", 1.0).split(",")[1];
-      setFlash(true);
-      setTimeout(() => setFlash(false), 180);
-
-      setCapturedPhotos((prev) => {
-        const idx = retakeIndexRef.current;
-        if (idx !== null && idx >= 0 && idx < prev.length) {
-          // Replace single photo at retake index
-          const next = [...prev];
-          next[idx] = b64;
-          return next;
+    // In "cover" mode, match visible viewport framing so portrait phone shots don't jump unexpectedly
+    let outW = rotW;
+    let outH = rotH;
+    const container = viewportContainerRef.current;
+    if (fitMode === "cover" && container && container.clientWidth > 0 && container.clientHeight > 0) {
+      const viewRatio = Math.max(0.58, Math.min(1.85, container.clientWidth / container.clientHeight));
+      const rotRatio = rotW / rotH;
+      if (Math.abs(rotRatio - viewRatio) > 0.12) {
+        if (rotRatio > viewRatio) {
+          outW = Math.round(rotH * viewRatio);
+          outH = rotH;
+        } else {
+          outW = rotW;
+          outH = Math.round(rotW / viewRatio);
         }
-        return [...prev, b64];
-      });
-      setRetakeIndex(null);
-      retakeIndexRef.current = null;
-
-      dispatch({
-        type: "ADD_GALLERY_ITEM",
-        payload: {
-          id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          thumbnail: b64,
-          fullImage: b64,
-          createdAt: new Date().toISOString(),
-          filters: liveFilter !== "normal" ? [{ id: liveFilter, filterType: liveFilter, params: {} }] : [],
-          itemType: "photo",
-        },
-      });
-      return;
+      }
     }
 
-    // For non-face filters: capture from raw video at full resolution
     canvas.width = outW;
     canvas.height = outH;
-
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
+    if (!ctx) return null;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
+
+    const isFaceFilter = FACE_FILTERS.includes(liveFilter);
+    const liveCanvas = liveRenderCanvasRef.current;
+    const source: HTMLCanvasElement | HTMLVideoElement =
+      isFaceFilter && liveCanvas && liveCanvas.width > 0 ? liveCanvas : video;
 
     ctx.save();
     ctx.translate(outW / 2, outH / 2);
     if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
     if (isMirrored) ctx.scale(-1, 1);
-    ctx.drawImage(video, -rawW / 2, -rawH / 2, rawW, rawH);
+    ctx.drawImage(source, -rawW / 2, -rawH / 2, rawW, rawH);
     ctx.restore();
 
-    // Apply non-face filter (B&W, Vintage, Dreamy, Vignette, Normal)
-    applyLiveFilter(ctx, canvas.width, canvas.height, liveFilter, []);
+    if (isFaceFilter) {
+      if (colorFilter !== "normal") {
+        applyLiveFilter(ctx, canvas.width, canvas.height, colorFilter as LiveFilter, []);
+      }
+    } else {
+      applyLiveFilter(ctx, canvas.width, canvas.height, liveFilter, []);
+    }
 
-    const b64 = canvas.toDataURL("image/png", 1.0).split(",")[1];
+    return canvas.toDataURL("image/png", 1.0).split(",")[1];
+  }, [fitMode, isMirrored, liveFilter, colorFilter, rotation]);
+
+  /* ── 5. Capture Photo ── */
+  const capturePhoto = useCallback(async () => {
+    // ── Hybrid Mode: Trigger hardware shutter on Sony A6000 / Canon T5 via USB ──
+    if (hybridMode && dslrConnected) {
+      setIsCapturingDslr(true);
+      try {
+        const dslrRes = await captureDslrPhoto();
+        if (dslrRes.success && dslrRes.image) {
+          const b64 = dslrRes.image;
+          setFlash(true);
+          setTimeout(() => setFlash(false), 220);
+
+          setCapturedPhotos((prev) => {
+            const idx = retakeIndexRef.current;
+            if (idx !== null && idx >= 0 && idx < prev.length) {
+              const next = [...prev];
+              next[idx] = b64;
+              return next;
+            }
+            return [...prev, b64];
+          });
+          setRetakeIndex(null);
+          retakeIndexRef.current = null;
+
+          dispatch({
+            type: "ADD_GALLERY_ITEM",
+            payload: {
+              id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+              thumbnail: b64,
+              fullImage: b64,
+              createdAt: new Date().toISOString(),
+              filters: liveFilter !== "normal" ? [{ id: liveFilter, filterType: liveFilter, params: {} }] : [],
+              itemType: "photo",
+            },
+          });
+          setIsCapturingDslr(false);
+          return;
+        } else {
+          console.warn("DSLR shutter returned error, falling back to webcam canvas:", dslrRes.error);
+        }
+      } catch (err) {
+        console.warn("DSLR capture threw error, falling back to webcam canvas:", err);
+      }
+      setIsCapturingDslr(false);
+    }
+
+    const b64 = captureCurrentFrameBase64();
+    if (!b64) return;
+
     setFlash(true);
     setTimeout(() => setFlash(false), 180);
 
@@ -1020,7 +1120,7 @@ export default function CameraPage() {
         itemType: "photo",
       },
     });
-  }, [isMirrored, liveFilter, rotation, dispatch]);
+  }, [captureCurrentFrameBase64, liveFilter, dispatch, hybridMode, dslrConnected]);
 
   /* ── 6. Video Recording ── */
   const startRecordingVideo = useCallback(() => {
@@ -1052,6 +1152,33 @@ export default function CameraPage() {
     }
   }, []);
 
+  /* ── Auto-pick friendly layout for shot count & portrait mobile shots ── */
+  const applyRecommendedLayout = useCallback(
+    async (photos: string[]) => {
+      if (photos.length === 1) {
+        dispatch({ type: "SET_LAYOUT", payload: "singleCard" });
+        return;
+      }
+      if (photos.length === 3) {
+        dispatch({ type: "SET_LAYOUT", payload: "strip3" });
+        return;
+      }
+      if (photos.length >= 4) {
+        const first = photos[0];
+        const isPortrait = await new Promise<boolean>((resolve) => {
+          const img = new window.Image();
+          img.onload = () => resolve(img.height > img.width * 1.08);
+          img.onerror = () => resolve(false);
+          img.src = first.startsWith("data:") ? first : `data:image/png;base64,${first}`;
+        });
+        if (isPortrait) {
+          dispatch({ type: "SET_LAYOUT", payload: "grid2x2portrait" });
+        }
+      }
+    },
+    [dispatch]
+  );
+
   /* ── 7. Shutter Logic ── */
   const handleShutter = useCallback(() => {
     // In retake mode: allow clicking shutter even if full, to replace the selected photo
@@ -1072,57 +1199,11 @@ export default function CameraPage() {
             clearInterval(timerId);
             setCountdown(null);
 
-            // Capture photo and store result in local array (not stale state)
-            const video = videoRef.current;
-            const canvas = canvasRef.current;
-            if (video && canvas) {
-              const rawW = video.videoWidth || 1920;
-              const rawH = video.videoHeight || 1080;
-              const isSideways = rotation % 180 !== 0;
-              const outW = isSideways ? rawH : rawW;
-              const outH = isSideways ? rawW : rawH;
-
-              // For face filters: use liveRenderCanvas (cover-crop + filter already applied)
-              const isFaceFilterQ = FACE_FILTERS.includes(liveFilter);
-              const liveCanvasQ = liveRenderCanvasRef.current;
-              if (isFaceFilterQ && liveCanvasQ && liveCanvasQ.width > 0) {
-                canvas.width = outW;
-                canvas.height = outH;
-                const ctx = canvas.getContext("2d");
-                if (ctx) {
-                  ctx.imageSmoothingEnabled = true;
-                  ctx.imageSmoothingQuality = "high";
-                  ctx.save();
-                  ctx.translate(outW / 2, outH / 2);
-                  if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-                  if (isMirrored) ctx.scale(-1, 1);
-                  ctx.drawImage(liveCanvasQ, -rawW / 2, -rawH / 2, rawW, rawH);
-                  ctx.restore();
-                  const b64 = canvas.toDataURL("image/png", 1.0).split(",")[1];
-                  quickPhotos.push(b64);
-                  setFlash(true);
-                  setTimeout(() => setFlash(false), 180);
-                }
-              } else {
-                canvas.width = outW;
-                canvas.height = outH;
-                const ctx = canvas.getContext("2d");
-                if (ctx) {
-                  ctx.imageSmoothingEnabled = true;
-                  ctx.imageSmoothingQuality = "high";
-                  ctx.save();
-                  ctx.translate(outW / 2, outH / 2);
-                  if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
-                  if (isMirrored) ctx.scale(-1, 1);
-                  ctx.drawImage(video, -rawW / 2, -rawH / 2, rawW, rawH);
-                  ctx.restore();
-                  applyLiveFilter(ctx, canvas.width, canvas.height, liveFilter, []);
-                  const b64 = canvas.toDataURL("image/png", 1.0).split(",")[1];
-                  quickPhotos.push(b64);
-                  setFlash(true);
-                  setTimeout(() => setFlash(false), 180);
-                }
-              }
+            const b64 = captureCurrentFrameBase64();
+            if (b64) {
+              quickPhotos.push(b64);
+              setFlash(true);
+              setTimeout(() => setFlash(false), 180);
             }
 
             currentShot += 1;
@@ -1130,9 +1211,10 @@ export default function CameraPage() {
               setTimeout(takeNextShot, 1200);
             } else {
               stopRecordingVideo();
-              // Dispatch all 4 photos THEN navigate
               dispatch({ type: "SET_CAPTURED_PHOTOS", payload: quickPhotos });
-              setTimeout(() => navigate("/photostrip"), 400);
+              applyRecommendedLayout(quickPhotos).then(() => {
+                setTimeout(() => navigate("/photostrip"), 350);
+              });
             }
           } else {
             setCountdown(c);
@@ -1156,7 +1238,20 @@ export default function CameraPage() {
         setCountdown(c);
       }
     }, 1000);
-  }, [countdown, capturedPhotos.length, targetCount, countdownSecs, capturePhoto, mode, startRecordingVideo, stopRecordingVideo, navigate, rotation, isMirrored, liveFilter, dispatch]);
+  }, [
+    countdown,
+    capturedPhotos.length,
+    targetCount,
+    countdownSecs,
+    capturePhoto,
+    captureCurrentFrameBase64,
+    applyRecommendedLayout,
+    mode,
+    startRecordingVideo,
+    stopRecordingVideo,
+    navigate,
+    dispatch,
+  ]);
 
   const handleRetake = () => {
     setCapturedPhotos([]);
@@ -1177,8 +1272,9 @@ export default function CameraPage() {
   };
 
   // Primary: go directly to Photostrip Editor (Frames, Stickers, Mix Fonts)
-  const handleProceed = () => {
+  const handleProceed = async () => {
     dispatch({ type: "SET_CAPTURED_PHOTOS", payload: capturedPhotos });
+    await applyRecommendedLayout(capturedPhotos);
     navigate("/photostrip");
   };
 
@@ -1214,16 +1310,15 @@ export default function CameraPage() {
     ? "💻 Kamera Aktif"
     : "💻 Laptop Cam";
 
-  // CSS filter for video element (non-face filters)
+  // CSS filter for video element — uses colorFilter (independent of face filter)
+  // When face filter active, this CSS is applied to the render canvas via canvas.style.filter in drawLiveFilter
   const videoCssFilter =
-    liveFilter === "bw"
+    colorFilter === "bw"
       ? "grayscale(100%) contrast(110%)"
-      : liveFilter === "vintage"
+      : colorFilter === "vintage"
       ? "sepia(60%) contrast(115%) brightness(95%)"
-      : liveFilter === "dreamy"
+      : colorFilter === "dreamy"
       ? "brightness(110%) saturate(125%) contrast(95%)"
-      : liveFilter === "face_beauty"
-      ? "brightness(105%) contrast(103%)"
       : "none";
 
   const isSideways = rotation % 180 !== 0;
@@ -1231,9 +1326,9 @@ export default function CameraPage() {
     position: "absolute",
     top: "50%",
     left: "50%",
-    width: isSideways ? "calc(100vh - 56px)" : "100%",
+    width: isSideways ? "calc(100dvh - 56px)" : "100%",
     height: isSideways ? "100vw" : "100%",
-    maxWidth: isSideways ? "calc(100vh - 56px)" : "100%",
+    maxWidth: isSideways ? "calc(100dvh - 56px)" : "100%",
     maxHeight: isSideways ? "100vw" : "100%",
     transform: `translate(-50%, -50%) rotate(${rotation}deg) ${isMirrored ? "scaleX(-1)" : ""}`,
     objectFit: fitMode,
@@ -1241,11 +1336,12 @@ export default function CameraPage() {
 
   return (
     <motion.div
+      ref={viewportContainerRef}
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="relative w-full bg-black overflow-hidden"
-      style={{ height: "calc(100vh - 56px)" }}
+      className="relative w-full bg-[#121215] overflow-hidden"
+      style={{ height: "calc(100dvh - 56px)" }}
     >
       {/* ── Video Viewfinder (hidden visually when face filter active, still needed for MediaPipe) ── */}
       <video
@@ -1258,7 +1354,7 @@ export default function CameraPage() {
           ...viewportStyle,
           filter: videoCssFilter,
           // When face filter active: hide video visually, show render canvas instead
-          opacity: FACE_FILTERS.includes(liveFilter) ? 0 : 1,
+          opacity: faceFilter !== "none" ? 0 : 1,
           pointerEvents: "none",
         }}
       />
@@ -1272,7 +1368,8 @@ export default function CameraPage() {
           ...viewportStyle,
           // Override transform: canvas content is already cover-cropped internally, no CSS scaleX needed here
           // (mirror is done by drawLiveFilter flipping srcX)
-          opacity: FACE_FILTERS.includes(liveFilter) ? 1 : 0,
+          // canvas.style.filter is set dynamically in drawLiveFilter to apply colorFilter on top
+          opacity: faceFilter !== "none" ? 1 : 0,
           transition: "opacity 0.2s",
           zIndex: 8,
         }}
@@ -1346,12 +1443,37 @@ export default function CameraPage() {
         )}
       </AnimatePresence>
 
+      {/* DSLR Shutter Capturing Indicator */}
+      <AnimatePresence>
+        {isCapturingDslr && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.95 }}
+            className="absolute inset-0 z-28 flex flex-col items-center justify-center bg-black/60 backdrop-blur-xs gap-3 pointer-events-none"
+          >
+            <div className="w-16 h-16 rounded-full bg-amber-500/20 border-2 border-amber-400 flex items-center justify-center animate-pulse shadow-lg">
+              <Camera size={32} className="text-amber-400" />
+            </div>
+            <div className="bg-black/80 px-4 py-2 rounded-xl border border-amber-500/40 text-center shadow-xl">
+              <div className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                <Loader2 size={16} className="animate-spin text-amber-400" />
+                <span>Menjepret dengan {dslrModel || "DSLR"}...</span>
+              </div>
+              <div className="text-[11px] text-gray-300 mt-0.5 font-mono">Resolusi tinggi (24MP) sedang diproses</div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Error Fallback */}
       {cameraError && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/85 z-20 gap-4 text-center p-6">
-          <Camera size={56} className="text-gray-500" />
-          <h2 className="text-white text-xl font-bold">Kamera Tidak Terdeteksi / Izin Diblokir</h2>
-          <p className="text-gray-400 text-sm max-w-md">
+        <div className="absolute inset-0 flex flex-col items-center justify-center paper-grid bg-[#FBF5E6]/95 z-20 gap-4 text-center p-6">
+          <div className="w-16 h-16 rounded-2xl bg-[#F7E9C6] border-2 border-[#18181B] shadow-[3px_3px_0_#18181B] flex items-center justify-center">
+            <Camera size={32} className="text-[#18181B]" />
+          </div>
+          <h2 className="text-[#18181B] text-xl font-black">Kamera Tidak Terdeteksi / Izin Diblokir</h2>
+          <p className="text-[#52525B] text-sm font-medium max-w-md">
             {!navigator?.mediaDevices?.getUserMedia
               ? "Browser memblokir kamera karena dibuka via IP HTTP lokal. Buka melalui http://localhost:5173"
               : "Pastikan webcam laptop atau kamera eksternal sudah terpasang dan izin kamera diizinkan."}
@@ -1360,15 +1482,15 @@ export default function CameraPage() {
             {window.location.hostname !== "localhost" && (
               <button
                 onClick={() => { window.location.href = window.location.href.replace(window.location.hostname, "localhost"); }}
-                className="px-5 py-2.5 bg-rose-600 rounded-2xl text-white font-medium hover:bg-rose-700"
+                className="btn-tactile px-5 py-2.5 bg-[#F59E0B] hover:bg-[#EA8C00] rounded-full text-[#18181B] text-sm font-extrabold"
               >
                 Buka via Localhost
               </button>
             )}
-            <button onClick={() => setShowPhoneModal(true)} className="flex items-center gap-2 px-5 py-2.5 bg-white/10 rounded-2xl text-white font-medium hover:bg-white/20">
+            <button onClick={() => setShowPhoneModal(true)} className="btn-tactile flex items-center gap-2 px-5 py-2.5 bg-[#1A75D2] rounded-full text-white text-sm font-bold">
               <Smartphone size={18} /> Sambungkan Kamera HP
             </button>
-            <label className="flex items-center gap-2 px-5 py-2.5 bg-white/10 rounded-2xl text-white font-medium cursor-pointer hover:bg-white/20">
+            <label className="btn-tactile flex items-center gap-2 px-5 py-2.5 bg-[#FFFDF7] hover:bg-[#F7E9C6] rounded-full text-[#18181B] text-sm font-bold cursor-pointer">
               <Upload size={18} /> Unggah Foto
               <input type="file" accept="image/*" multiple className="hidden" onChange={handleFileUpload} />
             </label>
@@ -1376,348 +1498,444 @@ export default function CameraPage() {
         </div>
       )}
 
-      {/* Top-Left: Shot counter + resolution + status */}
-      <div className="absolute top-4 left-4 z-20 flex items-center gap-2 flex-wrap">
-        <div className="bg-black/60 backdrop-blur-sm text-white text-xs font-mono px-3 py-1.5 rounded-full border border-white/10">
-          {mode === "quick" ? "⚡ QUICK MODE" : `${capturedPhotos.length} / ${targetCount} FOTO`}
-        </div>
-        {resolution && (
-          <div className="bg-black/50 backdrop-blur-sm text-gray-300 text-xs font-mono px-2.5 py-1 rounded-full border border-white/10">
-            {resolution}
-          </div>
-        )}
-
-        {/* ── Camera Switcher Dropdown (like Google Meet) ── */}
-        {!phoneConnected && devices.length > 0 && (
-          <div className="relative">
-            <button
-              onClick={() => setShowCameraDropdown((p) => !p)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full backdrop-blur-sm text-xs font-medium border transition-colors ${
-                showCameraDropdown
-                  ? "bg-rose-600 border-rose-500 text-white"
-                  : "bg-black/60 border-white/10 text-gray-200 hover:bg-black/80 hover:text-white"
-              }`}
-              title="Ganti kamera"
-            >
-              <Video size={12} className="flex-shrink-0" />
-              <span className="max-w-[120px] truncate">
-                {devices.find((d) => d.deviceId === selectedDeviceId)?.label?.replace(/\(.*?\)/g, "").trim() || "Kamera"}
-              </span>
-              <ChevronDown size={11} className={`flex-shrink-0 transition-transform ${showCameraDropdown ? "rotate-180" : ""}`} />
-            </button>
-
-            <AnimatePresence>
-              {showCameraDropdown && (
-                <motion.div
-                  initial={{ opacity: 0, y: -6, scale: 0.97 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -6, scale: 0.97 }}
-                  transition={{ duration: 0.14 }}
-                  className="absolute top-full left-0 mt-2 min-w-[220px] max-w-[300px] bg-black/90 backdrop-blur-md border border-white/15 rounded-2xl shadow-2xl overflow-hidden z-50"
-                >
-                  {/* Header */}
-                  <div className="flex items-center justify-between px-3 py-2 border-b border-white/10">
-                    <span className="text-[10px] text-gray-400 font-semibold uppercase tracking-widest">Pilih Kamera</span>
-                    <button
-                      onClick={async () => { await refreshDevices(); }}
-                      className="text-gray-500 hover:text-white transition-colors"
-                      title="Refresh daftar kamera"
-                    >
-                      <RefreshCw size={11} />
-                    </button>
-                  </div>
-
-                  {/* Device list */}
-                  <div className="py-1 max-h-56 overflow-y-auto">
-                    {devices.map((device, idx) => {
-                      const isActive = device.deviceId === selectedDeviceId;
-                      const label = device.label || `Kamera ${idx + 1}`;
-                      const isExternal = /external|usb|sony|imaging edge|capture|cam link|hdmi/i.test(label);
-                      const icon = isExternal ? "🎥" : idx === 0 ? "💻" : "📷";
-                      return (
-                        <button
-                          key={device.deviceId}
-                          onClick={() => {
-                            handleSelectCamera(device.deviceId);
-                            setShowCameraDropdown(false);
-                          }}
-                          className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors ${
-                            isActive
-                              ? "bg-rose-600/30 text-white"
-                              : "text-gray-300 hover:bg-white/10 hover:text-white"
-                          }`}
-                        >
-                          <span className="text-sm flex-shrink-0">{icon}</span>
-                          <div className="flex-1 min-w-0">
-                            <p className="text-xs font-medium truncate">{label}</p>
-                            {isExternal && (
-                              <p className="text-[10px] text-blue-400 font-mono">USB / Eksternal</p>
-                            )}
-                          </div>
-                          {isActive && (
-                            <Check size={13} className="text-rose-400 flex-shrink-0" />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Footer hint */}
-                  <div className="px-3 py-2 border-t border-white/10">
-                    <p className="text-[10px] text-gray-600 leading-tight">
-                      {devices.length} kamera terdeteksi. Pasang Sony A6000 via Imaging Edge &rarr; muncul otomatis.
-                    </p>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Close dropdown when clicking outside */}
-            {showCameraDropdown && (
-              <div
-                className="fixed inset-0 z-40"
-                onClick={() => setShowCameraDropdown(false)}
-              />
-            )}
-          </div>
-        )}
-
-        {phoneConnected && (
-          <div className="bg-emerald-600/90 text-white text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5">
-            <Smartphone size={13} /> HP Terhubung
-          </div>
-        )}
+      {/* Viewfinder Framing Corner Marks */}
+      <div className="pointer-events-none absolute inset-4 sm:inset-6 z-[11]">
+        <span className="absolute top-0 left-0 w-4 h-4 border-t-2 border-l-2 border-[#FFFDF7]/45" />
+        <span className="absolute top-0 right-0 w-4 h-4 border-t-2 border-r-2 border-[#FFFDF7]/45" />
+        <span className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-[#FFFDF7]/45" />
+        <span className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-[#FFFDF7]/45" />
       </div>
 
-      {/* Top-Right: Quick Actions */}
-      <div className="absolute top-4 right-4 z-20 flex gap-1.5 flex-wrap justify-end">
-        {/* Frame Theme Picker Button */}
-        <button
-          onClick={() => setShowFrameDrawer(true)}
-          className="px-3 py-2 rounded-full backdrop-blur-sm text-xs font-semibold flex items-center gap-1.5 border border-white/20 bg-rose-600 hover:bg-rose-700 text-white shadow-md transition-colors"
-          title="Pilih Tema Bingkai"
-        >
-          <Frame size={15} />
-          <span className="hidden sm:inline">Bingkai:</span>
-          <span className="max-w-[90px] sm:max-w-[140px] truncate">{selectedFrameTheme.name}</span>
-        </button>
+      {/* Top HUD Bar: Left status + Right quick actions (responsive, collision-free on mobile) */}
+      <div className="absolute top-3 left-3 right-3 z-20 flex items-start justify-between gap-2 pointer-events-none">
+        {/* Top-Left: Shot counter + resolution (desktop) + camera switcher */}
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap min-w-0 flex-1 pointer-events-auto">
+          <div className="bg-[#FFFDF7] text-[#18181B] text-[11px] sm:text-xs font-mono-tech font-bold px-2.5 sm:px-3 py-1.5 rounded-full border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-[#DF2B23] border border-[#18181B]" />
+            {mode === "quick" ? "QUICK 4×" : `${capturedPhotos.length}/${targetCount}`}
+          </div>
+          {resolution && (
+            <div className="hidden md:block bg-[#FFFDF7] text-[#52525B] text-[11px] font-mono-tech font-semibold px-2.5 py-1.5 rounded-full border-2 border-[#18181B] shadow-[2px_2px_0_#18181B]">
+              {resolution}
+            </div>
+          )}
 
-        <button
-          onClick={() => setShowPhoneModal(true)}
-          className={`px-3 py-2 rounded-full backdrop-blur-sm text-xs font-medium flex items-center gap-1.5 transition-colors border border-white/10 ${
-            phoneConnected ? "bg-emerald-600 text-white" : "bg-black/60 text-white hover:bg-black/80"
-          }`}
-          title="Koneksi Kamera HP"
-        >
-          <Smartphone size={16} />
-          <span className="hidden sm:inline">Kamera HP</span>
-        </button>
+          {/* ── Camera Switcher Dropdown ── */}
+          {!phoneConnected && devices.length > 0 && (
+            <div className="relative">
+              <button
+                onClick={() => setShowCameraDropdown((p) => !p)}
+                className={`btn-tactile-sm flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-bold ${
+                  showCameraDropdown
+                    ? "bg-[#F59E0B] text-[#18181B]"
+                    : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+                }`}
+                title="Ganti kamera"
+              >
+                <Video size={12} className="flex-shrink-0" />
+                <span className="max-w-[95px] sm:max-w-[140px] truncate">
+                  {devices.find((d) => d.deviceId === selectedDeviceId)?.label?.replace(/\(.*?\)/g, "").trim() || "Kamera"}
+                </span>
+                <ChevronDown size={11} className={`flex-shrink-0 transition-transform ${showCameraDropdown ? "rotate-180" : ""}`} />
+              </button>
 
-        {/* Flip front/back camera — with clear label when phone connected */}
-        {phoneConnected ? (
+              <AnimatePresence>
+                {showCameraDropdown && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6, scale: 0.97 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: -6, scale: 0.97 }}
+                    transition={{ duration: 0.14 }}
+                    className="absolute top-full left-0 mt-2 min-w-[230px] max-w-[85vw] sm:max-w-[300px] bg-[#FFFDF7] border-2 border-[#18181B] shadow-[4px_4px_0_#18181B] rounded-2xl overflow-hidden z-50"
+                  >
+                    <div className="flex items-center justify-between px-3.5 py-2 border-b-2 border-[#18181B] bg-[#F7E9C6]">
+                      <span className="text-[10px] text-[#18181B] font-mono-tech font-bold uppercase tracking-widest">Pilih Kamera</span>
+                      <button
+                        onClick={async () => { await refreshDevices(); }}
+                        className="text-[#18181B] hover:text-[#1A75D2] transition-colors"
+                        title="Refresh daftar kamera"
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                    </div>
+
+                    <div className="py-1 max-h-56 overflow-y-auto">
+                      {devices.map((device, idx) => {
+                        const isActive = device.deviceId === selectedDeviceId;
+                        const label = device.label || `Kamera ${idx + 1}`;
+                        const isExternal = /external|usb|sony|canon|imaging edge|capture|cam link|hdmi/i.test(label);
+                        return (
+                          <button
+                            key={device.deviceId}
+                            onClick={() => {
+                              handleSelectCamera(device.deviceId);
+                              setShowCameraDropdown(false);
+                            }}
+                            className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
+                              isActive
+                                ? "bg-[#F59E0B]/25 text-[#18181B] font-bold"
+                                : "text-[#52525B] hover:bg-[#FBF5E6] hover:text-[#18181B]"
+                            }`}
+                          >
+                            <Video size={13} className={isActive ? "text-[#1A75D2] flex-shrink-0" : "flex-shrink-0"} />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-xs font-bold truncate">{label}</p>
+                              {isExternal && (
+                                <p className="text-[10px] text-[#169C5B] font-mono-tech font-bold">USB / EKSTERNAL</p>
+                              )}
+                            </div>
+                            {isActive && (
+                              <Check size={14} className="text-[#169C5B] flex-shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="px-3.5 py-2 border-t-2 border-[#18181B] bg-[#FBF5E6]">
+                      <p className="text-[10px] text-[#52525B] font-medium leading-tight">
+                        {devices.length} kamera terdeteksi. Pasang DSLR / kamera eksternal → pilih di sini.
+                      </p>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              {showCameraDropdown && (
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowCameraDropdown(false)}
+                />
+              )}
+            </div>
+          )}
+
+          {phoneConnected && (
+            <div className="bg-[#169C5B] border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] text-white text-[11px] sm:text-xs font-bold px-2.5 sm:px-3 py-1.5 rounded-full flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-[#FFFDF7]" />
+              <Smartphone size={13} /> HP Aktif
+            </div>
+          )}
+        </div>
+
+        {/* Top-Right: Quick Actions */}
+        <div className="flex gap-1.5 flex-shrink-0 items-center justify-end pointer-events-auto">
           <button
-            onClick={handleFlipPhoneCamera}
-            className="px-3 py-2 rounded-full backdrop-blur-sm text-xs font-bold flex items-center gap-1.5 transition-colors border border-emerald-400/40 bg-emerald-600 hover:bg-emerald-700 text-white shadow-md"
-            title="Klik untuk pindah antara Kamera Depan & Belakang HP"
+            onClick={() => setShowFrameDrawer(true)}
+            className="btn-tactile-sm px-2.5 sm:px-3.5 py-1.5 rounded-full text-[11px] sm:text-xs font-extrabold flex items-center gap-1.5 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B]"
+            title="Pilih Tema Bingkai"
           >
-            <RotateCcw size={15} />
-            <span>Kamera HP: {phoneFacingMode === "environment" ? "Belakang 📷" : "Depan 🤳"}</span>
+            <Frame size={14} />
+            <span className="hidden sm:inline">Bingkai:</span>
+            <span className="max-w-[68px] sm:max-w-[140px] truncate">{selectedFrameTheme.name}</span>
           </button>
-        ) : (
+
           <button
-            onClick={handleFlipPhoneCamera}
-            className="w-10 h-10 rounded-full backdrop-blur-sm text-white flex items-center justify-center transition-colors border border-white/10 bg-black/60 hover:bg-black/80"
-            title="Ganti Perangkat Kamera"
+            onClick={() => setShowPhoneModal(true)}
+            className={`btn-tactile-sm hidden sm:flex px-3 py-1.5 rounded-full text-xs font-bold items-center gap-1.5 ${
+              phoneConnected
+                ? "bg-[#169C5B] text-white"
+                : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+            }`}
+            title="Koneksi Kamera HP"
           >
-            <RotateCcw size={18} />
+            <Smartphone size={14} />
+            <span className="hidden md:inline">Kamera HP</span>
           </button>
-        )}
 
-        <button
-          onClick={() => setIsMirrored((prev) => !prev)}
-          className={`w-10 h-10 rounded-full backdrop-blur-sm text-white flex items-center justify-center transition-colors border border-white/10 ${
-            isMirrored ? "bg-rose-600" : "bg-black/60 hover:bg-black/80"
-          }`}
-          title={isMirrored ? "Cermin: Aktif" : "Cermin: Mati"}
-        >
-          <FlipHorizontal size={18} />
-        </button>
+          {/* ── Mode Hybrid DSLR Button ── */}
+          <button
+            onClick={() => setHybridMode((p) => !p)}
+            className={`btn-tactile-sm ${dslrConnected ? "flex" : "hidden md:flex"} px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-bold items-center gap-1.5 ${
+              dslrConnected
+                ? hybridMode
+                  ? "bg-[#169C5B] text-white"
+                  : "bg-[#F7E9C6] text-[#18181B]"
+                : "bg-[#FFFDF7] text-[#52525B] hover:text-[#18181B]"
+            }`}
+            title={
+              dslrConnected
+                ? `Mode Hybrid aktif: Shutter jepret dengan ${dslrModel || "DSLR"}`
+                : "DSLR belum terdeteksi (Pastikan kamera ON, mode MF, dan PC Connection → PTP)"
+            }
+          >
+            <Camera size={14} />
+            <span className="hidden sm:inline font-mono-tech text-[11px]">
+              {dslrConnected
+                ? hybridMode
+                  ? `${dslrModel ? dslrModel.split(" ").slice(-2).join(" ") : "DSLR"} ON`
+                  : `${dslrModel ? dslrModel.split(" ").slice(-2).join(" ") : "DSLR"} OFF`
+                : "Hybrid DSLR"}
+            </span>
+          </button>
 
-        <button
-          onClick={() => setRotation((r) => (r + 90) % 360)}
-          className={`w-10 h-10 rounded-full backdrop-blur-sm text-white flex items-center justify-center transition-colors border border-white/10 ${
-            rotation !== 0 ? "bg-rose-600" : "bg-black/60 hover:bg-black/80"
-          }`}
-          title={`Putar Kamera (${rotation}°)`}
-        >
-          <RotateCw size={18} />
-        </button>
+          {/* Flip front/back camera */}
+          {phoneConnected ? (
+            <button
+              onClick={handleFlipPhoneCamera}
+              className="btn-tactile-sm px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-bold flex items-center gap-1 bg-[#169C5B] text-white"
+              title="Klik untuk pindah antara Kamera Depan & Belakang HP"
+            >
+              <RotateCcw size={14} />
+              <span className="hidden sm:inline">HP:</span>
+              <span>{phoneFacingMode === "environment" ? "Belakang" : "Depan"}</span>
+            </button>
+          ) : (
+            <button
+              onClick={handleFlipPhoneCamera}
+              className="btn-tactile-sm w-9 h-9 rounded-full text-[#18181B] flex items-center justify-center bg-[#FFFDF7] hover:bg-[#F7E9C6]"
+              title="Balik Kamera Depan / Belakang"
+            >
+              <RotateCcw size={15} />
+            </button>
+          )}
 
-        <button
-          onClick={() => setFitMode((prev) => (prev === "cover" ? "contain" : "cover"))}
-          className={`w-10 h-10 rounded-full backdrop-blur-sm text-white flex items-center justify-center transition-colors border border-white/10 ${
-            fitMode === "cover" ? "bg-rose-600" : "bg-black/60 hover:bg-black/80"
-          }`}
-          title={fitMode === "cover" ? "Layar Penuh (Klik untuk Mode Pas / Fit)" : "Layar Pas (Klik untuk Mode Penuh / Fill)"}
-        >
-          {fitMode === "cover" ? <Minimize size={18} /> : <Maximize size={18} />}
-        </button>
+          <button
+            onClick={() => setIsMirrored((prev) => !prev)}
+            className={`btn-tactile-sm hidden md:flex w-9 h-9 rounded-full items-center justify-center ${
+              isMirrored ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+            }`}
+            title={isMirrored ? "Cermin: Aktif" : "Cermin: Mati"}
+          >
+            <FlipHorizontal size={16} />
+          </button>
 
-        <button
-          onClick={() => setSidebarOpen((p) => !p)}
-          className={`w-10 h-10 rounded-full backdrop-blur-sm text-white flex items-center justify-center transition-colors border border-white/10 ${
-            sidebarOpen ? "bg-rose-600" : "bg-black/60 hover:bg-black/80"
-          }`}
-          title="Pengaturan"
-        >
-          {sidebarOpen ? <X size={19} /> : <SlidersHorizontal size={18} />}
-        </button>
+          <button
+            onClick={() => setRotation((r) => (r + 90) % 360)}
+            className={`btn-tactile-sm hidden md:flex w-9 h-9 rounded-full items-center justify-center ${
+              rotation !== 0 ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+            }`}
+            title={`Putar Kamera (${rotation}°)`}
+          >
+            <RotateCw size={16} />
+          </button>
+
+          <button
+            onClick={() => setFitMode((prev) => (prev === "cover" ? "contain" : "cover"))}
+            className={`btn-tactile-sm hidden md:flex w-9 h-9 rounded-full items-center justify-center ${
+              fitMode === "cover" ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+            }`}
+            title={fitMode === "cover" ? "Layar Penuh (Klik untuk Mode Pas / Fit)" : "Layar Pas (Klik untuk Mode Penuh / Fill)"}
+          >
+            {fitMode === "cover" ? <Minimize size={16} /> : <Maximize size={16} />}
+          </button>
+
+          <button
+            onClick={() => setSidebarOpen((p) => !p)}
+            className={`btn-tactile-sm w-9 h-9 rounded-full flex items-center justify-center ${
+              sidebarOpen ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
+            }`}
+            title="Pengaturan"
+          >
+            {sidebarOpen ? <X size={17} /> : <SlidersHorizontal size={16} />}
+          </button>
+        </div>
       </div>
 
       {/* ── Right Sidebar ── */}
       <AnimatePresence>
         {sidebarOpen && (
           <>
-            {/* Backdrop — click anywhere outside to close */}
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="absolute inset-0 z-[19] bg-black/30"
+              className="absolute inset-0 z-[29] bg-black/45"
               onClick={() => setSidebarOpen(false)}
             />
             <motion.div
               initial={{ x: 288, opacity: 0 }}
               animate={{ x: 0, opacity: 1 }}
               exit={{ x: 288, opacity: 0 }}
-              transition={{ type: "spring", stiffness: 320, damping: 32 }}
-              className="absolute top-0 right-0 h-full w-72 z-20 bg-black/90 backdrop-blur-md flex flex-col gap-4 p-5 border-l border-white/10 overflow-y-auto"
+              transition={{ type: "spring", stiffness: 360, damping: 34 }}
+              className="absolute top-0 right-0 h-full w-72 max-w-[85vw] z-30 paper-grid flex flex-col gap-4 p-4 sm:p-5 border-l-2 border-[#18181B] overflow-y-auto text-[#18181B]"
             >
-              {/* Header + close button */}
-              <div className="flex items-center justify-between pt-2 pb-2 border-b border-white/10 flex-shrink-0">
-                <span className="text-sm font-semibold text-white flex items-center gap-1.5">
-                  <SlidersHorizontal size={15} className="text-rose-500" /> Pengaturan
+              <div className="flex items-center justify-between pt-1 pb-2.5 border-b-2 border-[#18181B] flex-shrink-0">
+                <span className="text-xs font-mono-tech font-bold uppercase tracking-wider text-[#18181B] flex items-center gap-2">
+                  <SlidersHorizontal size={14} className="text-[#1A75D2]" /> Pengaturan Kamera
                 </span>
                 <button
                   onClick={() => setSidebarOpen(false)}
-                  className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
+                  className="btn-tactile-sm w-8 h-8 rounded-full bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] flex items-center justify-center"
                   title="Tutup sidebar"
                 >
                   <X size={14} />
                 </button>
               </div>
 
+              {/* Mobile Quick Toggles (Mirror, Rotate, Fit) */}
+              <div className="md:hidden">
+                <p className="text-[10px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-1.5">
+                  Tampilan Layar
+                </p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    onClick={() => setIsMirrored((prev) => !prev)}
+                    className={`btn-tactile-sm flex flex-col items-center gap-1 py-2 rounded-xl text-[11px] font-bold ${
+                      isMirrored ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#52525B]"
+                    }`}
+                  >
+                    <FlipHorizontal size={15} />
+                    <span>Cermin</span>
+                  </button>
+                  <button
+                    onClick={() => setRotation((r) => (r + 90) % 360)}
+                    className={`btn-tactile-sm flex flex-col items-center gap-1 py-2 rounded-xl text-[11px] font-bold ${
+                      rotation !== 0 ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#52525B]"
+                    }`}
+                  >
+                    <RotateCw size={15} />
+                    <span>Putar {rotation}°</span>
+                  </button>
+                  <button
+                    onClick={() => setFitMode((prev) => (prev === "cover" ? "contain" : "cover"))}
+                    className={`btn-tactile-sm flex flex-col items-center gap-1 py-2 rounded-xl text-[11px] font-bold ${
+                      fitMode === "cover" ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#52525B]"
+                    }`}
+                  >
+                    {fitMode === "cover" ? <Minimize size={15} /> : <Maximize size={15} />}
+                    <span>{fitMode === "cover" ? "Penuh" : "Pas"}</span>
+                  </button>
+                </div>
+              </div>
+
               {/* ── Camera Connect Section ── */}
               <div>
-                <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider mb-2">
-                  <Video size={13} className="text-rose-500" /> Koneksi Kamera
+                <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
+                  <Video size={13} className="text-[#1A75D2]" /> Koneksi Kamera
                 </p>
-                <div className="mb-2 px-2.5 py-1.5 bg-white/5 border border-white/10 rounded-xl flex items-center gap-2">
-                  <span className="text-xs text-gray-400">Sumber aktif:</span>
-                  <span className="text-xs font-semibold text-white">{cameraSourceLabel}</span>
+                <div className="mb-2 px-3 py-1.5 bg-[#FFFDF7] border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] rounded-xl flex items-center gap-2">
+                  <span className="text-xs text-[#52525B] font-medium">Aktif:</span>
+                  <span className="text-xs font-extrabold text-[#18181B]">{cameraSourceLabel}</span>
                 </div>
                 <div className="flex gap-1.5 mb-2">
                   <select
                     value={phoneConnected ? "phone" : selectedDeviceId}
                     onChange={(e) => { if (e.target.value === "phone") setShowPhoneModal(true); else handleSelectCamera(e.target.value); }}
-                    className="flex-1 bg-white/10 text-white text-xs rounded-xl p-2.5 border border-white/20 focus:outline-none focus:border-rose-500"
+                    className="flex-1 bg-[#FFFDF7] text-[#18181B] text-xs font-bold rounded-xl p-2.5 border-2 border-[#18181B] focus:outline-none focus:border-[#1A75D2]"
                   >
-                    {phoneConnected && <option value="phone" className="bg-gray-900 text-emerald-400">📱 Kamera HP (Wireless)</option>}
+                    {phoneConnected && <option value="phone">Kamera HP (Wireless)</option>}
                     {devices.map((device, idx) => (
-                      <option key={device.deviceId} value={device.deviceId} className="bg-gray-900 text-white">
+                      <option key={device.deviceId} value={device.deviceId}>
                         {device.label || `Kamera ${idx + 1}`}
                       </option>
                     ))}
-                    {devices.length === 0 && <option disabled className="bg-gray-900 text-gray-500">Tidak ada kamera terdeteksi</option>}
+                    {devices.length === 0 && <option disabled>Tidak ada kamera terdeteksi</option>}
                   </select>
-                  <button onClick={refreshDevices} className="w-9 h-9 flex items-center justify-center bg-white/10 hover:bg-white/20 text-white rounded-xl transition-colors flex-shrink-0" title="Refresh">
+                  <button onClick={refreshDevices} className="btn-tactile-sm w-10 h-10 flex items-center justify-center bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-xl flex-shrink-0" title="Refresh">
                     <RefreshCw size={14} />
                   </button>
                 </div>
                 <button
                   onClick={() => setShowPhoneModal(true)}
-                  className={`w-full py-2 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 transition-colors mb-1.5 ${phoneConnected ? "bg-emerald-600/80 text-white hover:bg-emerald-600" : "bg-white/10 hover:bg-white/20 text-white"}`}
+                  className={`btn-tactile-sm w-full py-2 rounded-full text-xs font-bold flex items-center justify-center gap-1.5 mb-2 ${
+                    phoneConnected ? "bg-[#169C5B] text-white" : "bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B]"
+                  }`}
                 >
-                  <Smartphone size={14} className={phoneConnected ? "text-white" : "text-rose-400"} />
-                  {phoneConnected ? "✓ HP Terhubung (Klik untuk info)" : "📱 Sambungkan HP (WiFi)"}
+                  <Smartphone size={14} />
+                  {phoneConnected ? "✓ HP Terhubung (Klik info)" : "Sambungkan HP (WiFi)"}
                 </button>
-                <div className="bg-white/5 border border-white/10 rounded-xl p-2.5">
-                  <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold mb-1"><Usb size={12} className="text-blue-400" /> USB / Capture Card</p>
-                  <p className="text-xs text-gray-500 leading-relaxed">Pasang <strong className="text-gray-300">DroidCam</strong> atau <strong className="text-gray-300">Iriun Webcam</strong> di HP + PC, lalu hubungkan via USB.</p>
+                <div className="bg-[#FFFDF7] border-2 border-[#18181B] rounded-xl p-2.5">
+                  <p className="flex items-center gap-1.5 text-xs text-[#18181B] font-bold mb-1"><Usb size={12} className="text-[#1A75D2]" /> USB / Capture Card</p>
+                  <p className="text-xs text-[#52525B] leading-relaxed">Pasang <strong className="text-[#18181B]">DroidCam</strong> atau <strong className="text-[#18181B]">Iriun Webcam</strong> di HP + PC, lalu hubungkan via USB.</p>
                 </div>
               </div>
 
               {/* ── Frame Theme Section in Sidebar ── */}
               <div>
                 <div className="flex items-center justify-between mb-2">
-                  <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider">
-                    <Frame size={13} className="text-rose-500" /> Bingkai Photostrip
+                  <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider">
+                    <Frame size={13} className="text-[#1A75D2]" /> Bingkai Photostrip
                   </p>
                   <button
                     onClick={() => { setSidebarOpen(false); setShowFrameDrawer(true); }}
-                    className="text-[11px] text-rose-400 font-bold hover:underline"
+                    className="text-[11px] text-[#1A75D2] font-extrabold hover:underline"
                   >
-                    Semua ({FRAME_THEMES.length})
+                    Semua ({allFrameThemes.length})
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5 mb-2">
-                  {FRAME_THEMES.slice(0, 6).map((theme) => (
+                  {allFrameThemes.slice(0, 6).map((theme) => (
                     <button
                       key={theme.id}
                       onClick={() => {
                         setSelectedFrameTheme(theme);
                         dispatch({ type: "SET_FRAME", payload: { color: theme.color, themeId: theme.id } });
                       }}
-                      className={`flex items-center gap-2 p-2 rounded-xl text-xs font-medium border text-left transition-all ${
+                      className={`btn-tactile-sm flex items-center gap-2 p-2 rounded-xl text-xs text-left ${
                         selectedFrameTheme.id === theme.id
-                          ? "border-rose-500 bg-rose-600/30 text-white font-bold"
-                          : "border-white/10 bg-white/5 text-gray-300 hover:bg-white/10"
+                          ? "bg-[#F7E9C6] text-[#18181B] font-extrabold"
+                          : "bg-[#FFFDF7] text-[#52525B] font-semibold hover:text-[#18181B]"
                       }`}
                     >
-                      <span className="w-3.5 h-3.5 rounded-full border border-white/30 flex-shrink-0" style={{ background: theme.color }} />
+                      <span className="w-3.5 h-3.5 rounded border border-[#18181B] flex-shrink-0" style={{ background: theme.color }} />
                       <span className="truncate">{theme.name}</span>
                     </button>
                   ))}
                 </div>
                 <button
                   onClick={() => navigate("/photostrip")}
-                  className="w-full py-2 bg-white/10 hover:bg-white/20 rounded-xl text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition-colors"
+                  className="btn-tactile-sm w-full py-2 bg-[#1A75D2] hover:bg-[#155EB0] rounded-full text-xs font-bold text-white flex items-center justify-center gap-1.5"
                 >
-                  <Sparkles size={13} className="text-amber-400" /> Buka Studio Bingkai & Stiker
+                  <Sparkles size={13} /> Buka Studio Bingkai &amp; Stiker
                 </button>
               </div>
 
               {/* ── Filter Section ── */}
               <div>
-                <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider mb-2">
-                  <SlidersHorizontal size={13} className="text-rose-500" /> Filter Kamera
+                <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
+                  <SlidersHorizontal size={13} className="text-[#1A75D2]" /> Filter Kamera
                 </p>
-                <p className="text-[10px] text-gray-500 uppercase tracking-wider mb-1.5 font-mono">Warna & Efek</p>
-                <div className="grid grid-cols-2 gap-1.5 mb-3">
-                  {LIVE_FILTERS.filter(f => !FACE_FILTERS.includes(f.id)).map((f) => (
-                    <button key={f.id} onClick={() => setLiveFilter(f.id)}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-all ${liveFilter === f.id ? "bg-rose-600 text-white shadow-sm" : "bg-white/10 text-gray-300 hover:bg-white/20"}`}>
-                      <span className="text-sm">{f.emoji}</span><span>{f.label}</span>
-                    </button>
-                  ))}
-                </div>
-                <p className="text-[10px] text-gray-500 uppercase tracking-wider mb-1.5 font-mono">🤖 AI Face Filter</p>
-                <div className="grid grid-cols-2 gap-1.5">
-                  {LIVE_FILTERS.filter(f => FACE_FILTERS.includes(f.id)).map((f) => (
-                    <button key={f.id} onClick={() => setLiveFilter(f.id)}
-                      className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-all border ${liveFilter === f.id ? "bg-green-600 text-white shadow-sm border-green-400/50" : "bg-white/5 text-green-300 hover:bg-green-900/40 border-green-800/40"}`}>
-                      <span className="text-sm">{f.emoji}</span><span>{f.label}</span>
-                    </button>
-                  ))}
-                </div>
-                {FACE_FILTERS.includes(liveFilter) && <p className="text-[10px] text-green-600/80 mt-2 font-mono">🤖 AI Face Aktif — scan wajah berjalan</p>}
 
-                {/* Blur strength slider — only shown for blur bg filter */}
-                {(liveFilter === "face_blur_bg" || liveFilter === "face_soft_blur") && (
-                  <div className="mt-3 bg-white/5 border border-white/10 rounded-xl p-3">
+                <p className="text-[10px] text-[#52525B] font-bold uppercase tracking-wider mb-1.5 font-mono-tech">Warna &amp; Efek Layar</p>
+                <div className="grid grid-cols-2 gap-1.5 mb-3">
+                  {([
+                    { id: "normal",   label: "Normal",   emoji: "○" },
+                    { id: "bw",       label: "B&W",      emoji: "◑" },
+                    { id: "vintage",  label: "Vintage",  emoji: "🎞" },
+                    { id: "dreamy",   label: "Dreamy",   emoji: "◎" },
+                    { id: "vignette", label: "Vignette", emoji: "◉" },
+                  ] as { id: ColorFilter; label: string; emoji: string }[]).map((f) => (
+                    <button key={f.id} onClick={() => setColorFilter(f.id)}
+                      className={`btn-tactile-sm flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold ${
+                        colorFilter === f.id
+                          ? "bg-[#F59E0B] text-[#18181B]"
+                          : "bg-[#FFFDF7] text-[#52525B] hover:text-[#18181B]"
+                      }`}>
+                      <span className="text-sm">{f.emoji}</span><span>{f.label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                <p className="text-[10px] text-[#52525B] font-bold uppercase tracking-wider mb-1.5 font-mono-tech">Efek Wajah</p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {([
+                    { id: "none",           label: "Nonaktif",  emoji: "✕" },
+                    { id: "face_spotlight", label: "Spotlight", emoji: "◉" },
+                    { id: "face_blur_bg",   label: "Blur BG",   emoji: "◐" },
+                    { id: "face_beauty",    label: "Beauty",    emoji: "✦" },
+                    { id: "face_soft_blur", label: "Soft Blur", emoji: "◌" },
+                    { id: "face_funny",     label: "Funny",     emoji: "☻" },
+                  ] as { id: FaceFilter; label: string; emoji: string }[]).map((f) => (
+                    <button key={f.id} onClick={() => setFaceFilter(f.id)}
+                      className={`btn-tactile-sm flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold ${
+                        faceFilter === f.id
+                          ? f.id === "none" ? "bg-[#F7E9C6] text-[#18181B]" : "bg-[#F59E0B] text-[#18181B]"
+                          : "bg-[#FFFDF7] text-[#52525B] hover:text-[#18181B]"
+                      }`}>
+                      <span className="text-xs font-mono">{f.emoji}</span><span>{f.label}</span>
+                    </button>
+                  ))}
+                </div>
+                {faceFilter !== "none" && colorFilter !== "normal" && (
+                  <p className="text-[10px] text-[#169C5B] mt-2 font-mono-tech font-bold">✓ Face + {colorFilter} aktif</p>
+                )}
+
+                {(faceFilter === "face_blur_bg" || faceFilter === "face_soft_blur") && (
+                  <div className="mt-3 bg-[#FFFDF7] border-2 border-[#18181B] rounded-xl p-3">
                     <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs text-gray-300 font-semibold">🫧 Kekuatan Blur</span>
-                      <span className="text-xs font-mono text-green-400 w-6 text-right">{blurStrength}</span>
+                      <span className="text-xs text-[#18181B] font-bold">Kekuatan Blur</span>
+                      <span className="text-xs font-mono-tech font-bold text-[#1A75D2] w-6 text-right">{blurStrength}</span>
                     </div>
                     <input
                       type="range"
@@ -1726,50 +1944,47 @@ export default function CameraPage() {
                       step={1}
                       value={blurStrength}
                       onChange={(e) => setBlurStrength(Number(e.target.value))}
-                      className="w-full h-1.5 rounded-full accent-green-500 cursor-pointer"
+                      className="w-full h-2 rounded-full accent-[#F59E0B] cursor-pointer"
                     />
-                    <div className="flex justify-between text-[10px] text-gray-600 mt-1">
-                      <span>Halus</span>
-                      <span>Kuat</span>
-                    </div>
                   </div>
                 )}
               </div>
 
               {/* ── Face Tracker Section ── */}
               <div>
-                <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider mb-2">
-                  <Scan size={13} className="text-rose-500" /> Face Tracker
+                <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
+                  <Scan size={13} className="text-[#1A75D2]" /> Face Tracker
                 </p>
-                <div className="bg-white/5 border border-white/10 rounded-xl p-3 flex flex-col gap-2">
+                <div className="bg-[#FFFDF7] border-2 border-[#18181B] rounded-xl p-3 flex flex-col gap-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-300">Overlay Deteksi Wajah</span>
+                    <span className="text-xs font-bold text-[#18181B]">Overlay Deteksi Wajah</span>
                     <button onClick={() => setShowFaceOverlay((p) => !p)}
-                      className={`px-3 py-1 rounded-lg text-xs font-semibold transition-all ${showFaceOverlay ? "bg-green-600 text-white" : "bg-white/10 text-gray-400 hover:bg-white/20"}`}>
+                      className={`btn-tactile-sm px-3 py-1 rounded-full text-xs font-mono-tech font-bold ${showFaceOverlay ? "bg-[#169C5B] text-white" : "bg-[#FBF5E6] text-[#52525B]"}`}>
                       {showFaceOverlay ? "ON" : "OFF"}
                     </button>
                   </div>
-                  {faceTrackerLoading && <p className="text-xs text-yellow-400 flex items-center gap-1.5"><span className="animate-spin inline-block">⟳</span> Memuat model AI...</p>}
-                  {faceTrackerReady && faceBoxes.length > 0 && <p className="text-xs text-green-400">✓ {faceBoxes.length} wajah terdeteksi</p>}
-                  {faceTrackerReady && faceBoxes.length === 0 && showFaceOverlay && <p className="text-xs text-gray-500">Tidak ada wajah di frame</p>}
-                  <p className="text-xs text-gray-600">Filter AI otomatis aktifkan scanner wajah.</p>
+                  {faceTrackerLoading && <p className="text-xs text-[#F59E0B] font-mono-tech font-bold">Memuat detektor wajah...</p>}
+                  {faceTrackerReady && faceBoxes.length > 0 && <p className="text-xs text-[#169C5B] font-mono-tech font-bold">✓ {faceBoxes.length} wajah terdeteksi</p>}
+                  {faceTrackerReady && faceBoxes.length === 0 && showFaceOverlay && <p className="text-xs text-[#52525B]">Tidak ada wajah di frame</p>}
                 </div>
               </div>
 
               {/* ── Mode Selector ── */}
               <div>
-                <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider mb-2">
-                  <Layers size={13} className="text-rose-500" /> Mode Foto
+                <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
+                  <Layers size={13} className="text-[#1A75D2]" /> Mode Foto
                 </p>
                 <div className="flex flex-col gap-1.5">
                   {[
                     { id: "single", label: "1 Foto (Single)" },
                     { id: "burst3", label: "3 Foto (Burst)" },
                     { id: "burst4", label: "4 Foto (Photostrip)" },
-                    { id: "quick", label: "⚡ Quick Mode (1-Sentuhan)" },
+                    { id: "quick", label: "Quick Mode (4× Otomatis)" },
                   ].map((m) => (
                     <button key={m.id} onClick={() => { setMode(m.id as Mode); setCapturedPhotos([]); }}
-                      className={`py-2 px-3 rounded-xl text-xs font-medium text-left transition-all ${mode === m.id ? "bg-rose-600 text-white" : "bg-white/10 text-gray-300 hover:bg-white/20"}`}>
+                      className={`btn-tactile-sm py-2 px-3 rounded-xl text-xs font-bold text-left ${
+                        mode === m.id ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#52525B] hover:text-[#18181B]"
+                      }`}>
                       {m.label}
                     </button>
                   ))}
@@ -1779,13 +1994,15 @@ export default function CameraPage() {
               {/* ── Timer ── */}
               {mode !== "quick" && (
                 <div>
-                  <p className="flex items-center gap-1.5 text-xs text-gray-300 font-semibold uppercase tracking-wider mb-2">
-                    <Clock size={13} className="text-rose-500" /> Timer Hitung Mundur
+                  <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
+                    <Clock size={13} className="text-[#1A75D2]" /> Timer Hitung Mundur
                   </p>
                   <div className="flex gap-2">
                     {COUNTDOWN_OPTIONS.map((s) => (
                       <button key={s} onClick={() => setCountdownSecs(s)}
-                        className={`flex-1 py-2 rounded-xl text-xs font-medium transition-all ${countdownSecs === s ? "bg-rose-600 text-white" : "bg-white/10 text-gray-300 hover:bg-white/20"}`}>
+                        className={`btn-tactile-sm flex-1 py-2 rounded-xl text-xs font-mono-tech font-bold ${
+                          countdownSecs === s ? "bg-[#F59E0B] text-[#18181B]" : "bg-[#FFFDF7] text-[#52525B] hover:text-[#18181B]"
+                        }`}>
                         {s}s
                       </button>
                     ))}
@@ -1794,8 +2011,8 @@ export default function CameraPage() {
               )}
 
               {/* ── Upload ── */}
-              <div className="mt-auto pt-4 border-t border-white/10">
-                <label className="flex items-center justify-center gap-2 py-2.5 w-full rounded-xl bg-white/10 text-gray-200 text-xs font-medium cursor-pointer hover:bg-white/20 transition-colors">
+              <div className="mt-auto pt-4 border-t-2 border-[#18181B]">
+                <label className="btn-tactile-sm flex items-center justify-center gap-2 py-2.5 w-full rounded-full bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] text-xs font-bold cursor-pointer">
                   <Upload size={15} /> Unggah Berkas Foto
                   <input type="file" accept="image/*" multiple className="hidden" onChange={handleFileUpload} />
                 </label>
@@ -1805,161 +2022,209 @@ export default function CameraPage() {
         )}
       </AnimatePresence>
 
-            {/* ── Countdown Overlay ── */}
+      {/* ── Countdown Overlay ── */}
       <AnimatePresence>
         {countdown !== null && (
           <motion.div
             key={countdown}
-            initial={{ scale: 1.5, opacity: 0 }}
+            initial={{ scale: 1.35, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
-            exit={{ scale: 0.7, opacity: 0 }}
-            transition={{ duration: 0.3 }}
+            exit={{ scale: 0.8, opacity: 0 }}
+            transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
             className="absolute inset-0 flex items-center justify-center z-30 pointer-events-none"
           >
-            <span className="text-[10rem] font-black text-white drop-shadow-2xl leading-none select-none">
-              {countdown}
-            </span>
+            <div className="w-40 h-40 sm:w-48 sm:h-48 rounded-full border-4 border-[#18181B] bg-[#F59E0B] shadow-[6px_6px_0_#18181B] flex items-center justify-center">
+              <span className="text-7xl sm:text-8xl font-black text-[#18181B] tabular-nums leading-none select-none">
+                {countdown}
+              </span>
+            </div>
           </motion.div>
         )}
       </AnimatePresence>
 
-      {/* ── Shutter Button ── */}
       {/* ── Frame & Quick Nav Bar (Above Shutter) ── */}
       {capturedPhotos.length === 0 && (
-        <div className="absolute bottom-28 left-0 right-0 z-20 flex justify-center items-center gap-2 px-4 pointer-events-auto">
+        <div className="absolute bottom-24 sm:bottom-28 left-0 right-0 z-20 flex justify-center items-center flex-wrap gap-2 px-3 pointer-events-auto">
           <button
             onClick={() => setShowFrameDrawer(true)}
-            className="flex items-center gap-1.5 px-4 py-2 bg-black/70 hover:bg-black/90 backdrop-blur-md rounded-full text-xs font-semibold text-white border border-white/20 transition-all shadow-lg active:scale-95"
+            className="btn-tactile-sm flex items-center gap-1.5 px-3.5 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] rounded-full text-[11px] sm:text-xs font-bold text-[#18181B]"
           >
-            <Frame size={14} className="text-rose-400" />
-            <span>Pilih Bingkai ({selectedFrameTheme.name})</span>
+            <Frame size={13} className="text-[#1A75D2]" />
+            <span className="max-w-[140px] sm:max-w-none truncate">Bingkai: {selectedFrameTheme.name}</span>
           </button>
           <button
             onClick={() => navigate("/photostrip")}
-            className="flex items-center gap-1.5 px-4 py-2 bg-black/70 hover:bg-black/90 backdrop-blur-md rounded-full text-xs font-semibold text-white border border-white/20 transition-all shadow-lg active:scale-95"
+            className="btn-tactile-sm flex items-center gap-1.5 px-3.5 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] rounded-full text-[11px] sm:text-xs font-bold text-[#18181B]"
           >
-            <Sparkles size={14} className="text-amber-400" />
-            <span>Desain & Stiker</span>
+            <Sparkles size={13} className="text-[#F59E0B]" />
+            <span>Studio &amp; Stiker</span>
           </button>
         </div>
       )}
 
-      <div className="absolute bottom-6 left-0 right-0 z-20 flex justify-center">
-        <button
+      {/* ── Double-Ring Shutter Button ── */}
+      <div className="absolute bottom-5 sm:bottom-6 left-0 right-0 z-20 flex justify-center pointer-events-none">
+        <motion.button
+          whileHover={{ scale: 1.05 }}
+          whileTap={{ scale: 0.9, y: 2 }}
+          transition={{ type: "spring", stiffness: 500, damping: 28 }}
           onClick={handleShutter}
           disabled={countdown !== null || (mode !== "quick" && capturedPhotos.length >= targetCount && retakeIndex === null)}
-          className="w-20 h-20 rounded-full bg-rose-600 shadow-xl flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed hover:bg-rose-700 active:scale-95 transition-all border-4 border-white/30"
+          className="pointer-events-auto w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#FFFDF7] border-2 border-[#18181B] shadow-[3px_3px_0_#18181B] p-1.5 flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           title={retakeIndex !== null ? `Ambil ulang foto #${retakeIndex + 1}` : "Ambil Foto"}
         >
-          {mode === "quick" ? <Zap size={34} className="text-white" /> : <Camera size={34} className="text-white" />}
-        </button>
+          <span className="w-full h-full rounded-full bg-[#F59E0B] hover:bg-[#EA8C00] border-2 border-[#18181B] transition-colors flex items-center justify-center">
+            {mode === "quick" ? (
+              <Zap size={24} className="text-[#18181B] sm:w-[28px] sm:h-[28px]" />
+            ) : (
+              <Camera size={24} className="text-[#18181B] sm:w-[28px] sm:h-[28px]" />
+            )}
+          </span>
+        </motion.button>
       </div>
 
-      {/* ── Thumbnail Strip ── */}
+      {/* ── Thumbnail Previews — left side ONLY (pure preview boxes, never covering shutter) ── */}
       <AnimatePresence>
         {capturedPhotos.length > 0 && mode !== "quick" && (
           <motion.div
-            initial={{ y: 100, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: 100, opacity: 0 }}
-            transition={{ type: "spring", stiffness: 320, damping: 32 }}
-            className="absolute bottom-0 left-0 right-0 z-25 bg-black/90 border-t border-white/10 py-3 px-4"
+            initial={{ x: -100, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={{ x: -100, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 360, damping: 32 }}
+            className="absolute left-3 top-1/2 -translate-y-1/2 z-20 flex flex-col gap-2 items-center max-h-[calc(100dvh-140px)] overflow-y-auto py-1 px-1"
           >
-            {/* Retake mode banner */}
             <AnimatePresence>
               {retakeIndex !== null && (
                 <motion.div
-                  initial={{ opacity: 0, y: -8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -8 }}
-                  className="flex items-center justify-between gap-2 mb-2 px-3 py-1.5 bg-amber-500/20 border border-amber-400/40 rounded-xl"
+                  initial={{ opacity: 0, x: -8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: -8 }}
+                  className="flex flex-col gap-1 p-1.5 bg-[#FFFDF7] border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] rounded-xl max-w-[70px]"
                 >
-                  <span className="text-amber-300 text-xs font-semibold flex items-center gap-1.5">
-                    <RotateCcw size={12} className="animate-spin" />
-                    Mode Ulang: Foto #{retakeIndex + 1} — Tekan tombol kamera untuk ambil ulang
+                  <span className="text-[#1A75D2] text-[9px] font-mono-tech font-bold flex items-center gap-1 leading-tight">
+                    <RotateCcw size={9} className="animate-spin flex-shrink-0" />
+                    #{retakeIndex + 1}
                   </span>
                   <button
                     onClick={handleCancelRetake}
-                    className="text-amber-400 hover:text-white text-xs font-bold flex items-center gap-1"
+                    className="text-[#DF2B23] text-[9px] font-extrabold flex items-center gap-0.5"
                   >
-                    <X size={12} /> Batal
+                    <X size={9} /> Batal
                   </button>
                 </motion.div>
               )}
             </AnimatePresence>
 
-            <div className="flex items-center justify-between gap-3 max-w-2xl mx-auto">
-              {/* Thumbnail list — click to retake that specific photo */}
-              <div className="flex gap-2 overflow-x-auto pb-1">
-                {capturedPhotos.map((photo, i) => (
-                  <div key={i} className="relative flex-shrink-0 group">
-                    <img
-                      src={`data:image/png;base64,${photo}`}
-                      alt={`Foto ${i + 1}`}
-                      className={`h-14 w-14 object-cover rounded-lg border-2 transition-all cursor-pointer ${
-                        retakeIndex === i
-                          ? "border-amber-400 ring-2 ring-amber-400/60 scale-105"
-                          : "border-rose-600 hover:border-amber-400 hover:scale-105"
-                      }`}
-                      onClick={() =>
-                        retakeIndex === i ? handleCancelRetake() : handleRetakePhoto(i)
-                      }
-                      title={retakeIndex === i ? "Klik untuk batalkan" : `Klik untuk ulang foto #${i + 1}`}
-                    />
-                    {/* Hover overlay with retake icon */}
-                    <div
-                      className={`absolute inset-0 rounded-lg flex items-center justify-center transition-opacity ${
-                        retakeIndex === i
-                          ? "bg-amber-400/30 opacity-100"
-                          : "bg-black/50 opacity-0 group-hover:opacity-100"
-                      }`}
-                      onClick={() =>
-                        retakeIndex === i ? handleCancelRetake() : handleRetakePhoto(i)
-                      }
-                    >
-                      <RotateCcw size={16} className={retakeIndex === i ? "text-amber-300" : "text-white"} />
-                    </div>
-                    {/* Number badge */}
-                    <span className="absolute -top-1 -left-1 w-4 h-4 bg-rose-600 rounded-full text-white text-[9px] font-bold flex items-center justify-center">
-                      {i + 1}
-                    </span>
-                  </div>
-                ))}
-                {Array.from({ length: Math.max(0, targetCount - capturedPhotos.length) }).map((_, i) => (
-                  <div key={`empty-${i}`} className="h-14 w-14 rounded-lg border-2 border-dashed border-white/20 flex-shrink-0 flex items-center justify-center">
-                    <Camera size={16} className="text-white/30" />
-                  </div>
-                ))}
-              </div>
-
-              {/* Action buttons */}
-              <div className="flex gap-2 flex-shrink-0">
-                <button
-                  onClick={handleRetake}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-white/10 rounded-xl text-xs font-medium text-white hover:bg-white/20 transition-colors"
-                  title="Ulang semua foto dari awal"
+            <div className="flex flex-col gap-2">
+              {capturedPhotos.map((photo, i) => (
+                <motion.div
+                  key={i}
+                  initial={{ scale: 0.85, rotate: -3, opacity: 0 }}
+                  animate={{ scale: 1, rotate: 0, opacity: 1 }}
+                  transition={{ type: "spring", stiffness: 420, damping: 24 }}
+                  className="relative flex-shrink-0 group"
                 >
-                  <RotateCcw size={14} /> Semua
-                </button>
-                {capturedPhotos.length >= targetCount && retakeIndex === null && (
-                  <>
-                    <button
-                      onClick={handleProceedStudio}
-                      className="hidden sm:flex items-center gap-1.5 px-3 py-2 bg-white/10 rounded-xl text-xs font-medium text-white hover:bg-white/20 transition-colors"
-                      title="Filter Pengolahan Citra Digital (DIP)"
-                    >
-                      Filter Studio
-                    </button>
-                    <button
-                      onClick={handleProceed}
-                      className="flex items-center gap-1.5 px-4 py-2 bg-rose-600 rounded-xl text-xs font-bold text-white hover:bg-rose-700 transition-colors shadow-sm"
-                    >
-                      Bingkai & Stiker <ArrowRight size={14} />
-                    </button>
-                  </>
-                )}
-              </div>
+                  <img
+                    src={`data:image/png;base64,${photo}`}
+                    alt={`Foto ${i + 1}`}
+                    className={`h-12 w-12 sm:h-14 sm:w-14 object-cover rounded-xl border-2 transition-all cursor-pointer shadow-[2px_2px_0_#18181B] ${
+                      retakeIndex === i
+                        ? "border-[#DF2B23] scale-105"
+                        : "border-[#18181B] group-hover:-translate-y-0.5"
+                    }`}
+                    onClick={() =>
+                      retakeIndex === i ? handleCancelRetake() : handleRetakePhoto(i)
+                    }
+                    title={retakeIndex === i ? "Klik untuk batalkan" : `Klik untuk ulang foto #${i + 1}`}
+                  />
+                  <div
+                    className={`absolute inset-0 rounded-xl flex items-center justify-center transition-opacity pointer-events-none ${
+                      retakeIndex === i
+                        ? "bg-[#DF2B23]/25 opacity-100"
+                        : "bg-black/45 opacity-0 group-hover:opacity-100"
+                    }`}
+                  >
+                    <RotateCcw size={14} className="text-white" />
+                  </div>
+                  <span className="absolute -top-1.5 -left-1.5 px-1.5 h-4 bg-[#F59E0B] border border-[#18181B] rounded text-[#18181B] text-[9px] font-mono-tech font-extrabold flex items-center justify-center">
+                    0{i + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setQrInitialIndex(i);
+                      setShowQrModal(true);
+                    }}
+                    className="absolute -bottom-1.5 -right-1.5 w-5 h-5 bg-[#1A75D2] border border-[#18181B] rounded-md text-white flex items-center justify-center shadow opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                    title={`Scan QR unduh Foto #${i + 1} ke HP`}
+                  >
+                    <QrCode size={10} />
+                  </button>
+                </motion.div>
+              ))}
+              {Array.from({ length: Math.max(0, targetCount - capturedPhotos.length) }).map((_, i) => (
+                <div
+                  key={`empty-${i}`}
+                  className="h-12 w-12 sm:h-14 sm:w-14 rounded-xl border-2 border-dashed border-[#18181B] bg-[#FFFDF7]/85 flex-shrink-0 flex items-center justify-center"
+                >
+                  <Camera size={14} className="text-[#52525B]" />
+                </div>
+              ))}
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* ── Floating Session Action Pills (bottom-right, never covers center shutter!) ── */}
+      <AnimatePresence>
+        {capturedPhotos.length > 0 && mode !== "quick" && (
+          <motion.div
+            initial={{ y: 20, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 20, opacity: 0 }}
+            className="absolute bottom-6 right-3 sm:right-6 z-20 flex flex-col sm:flex-row items-end sm:items-center gap-2"
+          >
+            <button
+              onClick={handleRetake}
+              className="btn-tactile-sm flex items-center gap-1.5 px-3 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] rounded-full text-xs font-bold text-[#18181B]"
+              title="Ulang semua foto dari awal"
+            >
+              <RotateCcw size={13} />
+              <span>Ulang</span>
+            </button>
+
+            <button
+              onClick={() => {
+                setQrInitialIndex(Math.max(0, capturedPhotos.length - 1));
+                setShowQrModal(true);
+              }}
+              className="btn-tactile-sm flex items-center gap-1.5 px-3.5 py-2 bg-[#1A75D2] hover:bg-[#155EB0] rounded-full text-xs font-bold text-white"
+              title="Unduh foto yang sudah dijepret ke HP lewat QR Code"
+            >
+              <QrCode size={14} />
+              <span>QR HP</span>
+            </button>
+
+            {capturedPhotos.length >= targetCount && retakeIndex === null && (
+              <>
+                <button
+                  onClick={handleProceedStudio}
+                  className="btn-tactile-sm hidden sm:flex items-center gap-1.5 px-3.5 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] rounded-full text-xs font-bold text-[#18181B]"
+                  title="Edit filter foto terlebih dahulu"
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>Filter Studio</span>
+                </button>
+                <button
+                  onClick={handleProceed}
+                  className="btn-tactile-sm flex items-center gap-1.5 px-4 py-2 bg-[#F59E0B] hover:bg-[#EA8C00] rounded-full text-xs font-extrabold text-[#18181B]"
+                >
+                  <span>Lanjut</span>
+                  <ArrowRight size={14} />
+                </button>
+              </>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -1967,49 +2232,49 @@ export default function CameraPage() {
       {/* ── Phone Modal ── */}
       <AnimatePresence>
         {showPhoneModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
             <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
+              initial={{ scale: 0.94, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              className="bg-gray-900 border border-white/10 text-white rounded-3xl max-w-md w-full p-6 relative"
+              exit={{ scale: 0.94, opacity: 0 }}
+              className="studio-card rounded-2xl max-w-md w-full p-6 relative text-[#18181B]"
             >
-              <button onClick={() => setShowPhoneModal(false)} className="absolute top-4 right-4 text-gray-400 hover:text-white p-2">
-                <X size={20} />
+              <button onClick={() => setShowPhoneModal(false)} className="btn-tactile-sm absolute top-4 right-4 bg-[#F7E9C6] text-[#18181B] p-1.5 rounded-full">
+                <X size={16} />
               </button>
-              <div className="flex items-center gap-2 mb-2 text-rose-500 font-semibold text-sm">
-                <Smartphone size={18} /> Sambungkan Kamera HP
+              <div className="flex items-center gap-2 mb-2 text-[#1A75D2] font-mono-tech font-bold text-xs uppercase tracking-wider">
+                <Smartphone size={15} /> Sambungkan Kamera HP
               </div>
-              <h3 className="text-lg font-bold mb-4">Gunakan HP Sebagai Kamera Booth</h3>
+              <h3 className="text-lg font-extrabold mb-4">Gunakan HP Sebagai Kamera</h3>
 
               {phoneConnected ? (
-                <div className="text-center py-6 bg-emerald-950/40 rounded-2xl border border-emerald-500/30 mb-4">
-                  <CheckCircle2 size={48} className="text-emerald-400 mx-auto mb-2" />
-                  <p className="font-bold text-white">HP Anda Sudah Terhubung!</p>
-                  <p className="text-xs text-gray-300 mt-1">Live video stream dari kamera HP sedang aktif.</p>
+                <div className="text-center py-6 bg-[#169C5B]/15 rounded-xl border-2 border-[#18181B] mb-4">
+                  <CheckCircle2 size={44} className="text-[#169C5B] mx-auto mb-2" />
+                  <p className="font-extrabold text-[#18181B]">HP Anda Sudah Terhubung</p>
+                  <p className="text-xs text-[#52525B] mt-1">Live video stream dari kamera HP sedang aktif.</p>
                 </div>
               ) : (
-                <div className="flex flex-col items-center justify-center bg-black/50 p-4 rounded-2xl border border-white/10 mb-4">
+                <div className="flex flex-col items-center justify-center bg-[#FBF5E6] p-4 rounded-xl border-2 border-[#18181B] mb-4">
                   {phoneQrUrl ? (
-                    <img src={phoneQrUrl} alt="QR Code Kamera HP" className="w-48 h-48 rounded-xl bg-white p-2" />
+                    <img src={phoneQrUrl} alt="QR Code Kamera HP" className="w-48 h-48 rounded-xl bg-white p-2 border-2 border-[#18181B]" />
                   ) : (
-                    <div className="w-48 h-48 flex items-center justify-center text-xs text-gray-400">Membuat QR Code...</div>
+                    <div className="w-48 h-48 flex items-center justify-center text-xs text-[#52525B]">Membuat QR Code...</div>
                   )}
-                  <p className="text-xs text-gray-300 text-center mt-3">
-                    Scan QR Code ini menggunakan kamera smartphone Anda. Kamera HP akan otomatis tersambung ke layar booth.
+                  <p className="text-xs text-[#52525B] font-medium text-center mt-3">
+                    Scan QR Code ini menggunakan kamera smartphone Anda untuk streaming kamera HP.
                   </p>
                 </div>
               )}
 
-              <div className="bg-white/5 p-3 rounded-xl text-xs text-gray-400 space-y-1 mb-4">
-                <p className="font-semibold text-white">Alternatif Kabel USB (0-Latency HD):</p>
-                <p>1. Pasang aplikasi <strong>DroidCam</strong> atau <strong>Iriun Webcam</strong> di HP dan PC.</p>
-                <p>2. Hubungkan HP via USB, kamera HP akan langsung muncul di dropdown <em>Sumber Kamera</em>.</p>
+              <div className="bg-[#FBF5E6] border-2 border-[#18181B] p-3 rounded-xl text-xs text-[#52525B] space-y-1 mb-4">
+                <p className="font-bold text-[#18181B]">Alternatif Kabel USB (0-Latency HD):</p>
+                <p>1. Pasang aplikasi <strong className="text-[#18181B]">DroidCam</strong> atau <strong className="text-[#18181B]">Iriun Webcam</strong> di HP dan PC.</p>
+                <p>2. Hubungkan HP via USB, kamera akan langsung muncul di dropdown kamera.</p>
               </div>
 
               <button
                 onClick={() => setShowPhoneModal(false)}
-                className="w-full py-3 bg-rose-600 rounded-xl text-sm font-semibold text-white hover:bg-rose-700 transition-colors"
+                className="btn-tactile w-full py-3 bg-[#F59E0B] hover:bg-[#EA8C00] rounded-full text-sm font-extrabold text-[#18181B]"
               >
                 {phoneConnected ? "Gunakan Kamera HP Ini" : "Tutup"}
               </button>
@@ -2019,30 +2284,30 @@ export default function CameraPage() {
 
         {/* ── Frame Selection Drawer / Modal ── */}
         {showFrameDrawer && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
             <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
+              initial={{ scale: 0.94, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              className="bg-gray-900 border border-white/10 text-white rounded-3xl max-w-2xl w-full p-6 relative max-h-[85vh] flex flex-col"
+              exit={{ scale: 0.94, opacity: 0 }}
+              className="studio-card rounded-2xl max-w-2xl w-full p-5 sm:p-6 relative max-h-[85vh] flex flex-col text-[#18181B]"
             >
               <button
                 onClick={() => setShowFrameDrawer(false)}
-                className="absolute top-4 right-4 text-gray-400 hover:text-white p-2"
+                className="btn-tactile-sm absolute top-4 right-4 bg-[#F7E9C6] text-[#18181B] p-1.5 rounded-full"
                 title="Tutup"
               >
-                <X size={20} />
+                <X size={16} />
               </button>
-              <div className="flex items-center gap-2 mb-1 text-rose-500 font-semibold text-sm">
-                <Frame size={18} /> Tema Bingkai Photostrip
+              <div className="flex items-center gap-2 mb-1 text-[#1A75D2] font-mono-tech font-bold text-xs uppercase tracking-wider">
+                <Frame size={15} /> Tema Bingkai Photostrip
               </div>
-              <h3 className="text-xl font-bold mb-1">Pilih Desain Bingkai Favorit</h3>
-              <p className="text-xs text-gray-400 mb-4">
-                Pilih tema warna bingkai yang akan digunakan untuk mencetak foto Anda ({FRAME_THEMES.length} pilihan).
+              <h3 className="text-xl font-black mb-1">Pilih Desain Bingkai</h3>
+              <p className="text-xs text-[#52525B] font-medium mb-4">
+                Pilih tema bingkai photostrip ({allFrameThemes.length} pilihan).
               </p>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 overflow-y-auto pr-1 flex-1 py-1">
-                {FRAME_THEMES.map((theme) => (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 overflow-y-auto pr-1 flex-1 py-1">
+                {allFrameThemes.map((theme) => (
                   <button
                     key={theme.id}
                     onClick={() => {
@@ -2050,58 +2315,74 @@ export default function CameraPage() {
                       dispatch({ type: "SET_FRAME", payload: { color: theme.color, themeId: theme.id } });
                       setShowFrameDrawer(false);
                     }}
-                    className={`flex items-center gap-2.5 p-3 rounded-2xl border text-left transition-all ${
+                    className={`btn-tactile-sm flex items-center gap-2.5 p-3 rounded-xl text-left ${
                       selectedFrameTheme.id === theme.id
-                        ? "border-rose-500 bg-rose-950/40 shadow-md ring-2 ring-rose-500/50"
-                        : "border-white/10 bg-white/5 hover:bg-white/10"
+                        ? "bg-[#F7E9C6]"
+                        : "bg-[#FBF5E6] hover:bg-[#FFFDF7]"
                     }`}
                   >
                     <span
-                      className="w-8 h-8 rounded-xl border border-white/30 flex-shrink-0 shadow-sm overflow-hidden"
+                      className="w-8 h-8 rounded-lg border-2 border-[#18181B] flex-shrink-0 overflow-hidden"
                       style={
                         theme.type === "image" && theme.imageUrl
                           ? {
-                              backgroundImage: `url(${import.meta.env.BASE_URL}${theme.imageUrl})`,
+                              backgroundImage: `url(${resolveThemeImageUrl(theme.imageUrl)})`,
                               backgroundSize: "cover",
                               backgroundPosition: "center",
+                              backgroundColor: theme.color,
                             }
+                          : theme.type === "gradient" && theme.gradient
+                          ? { background: `linear-gradient(135deg, ${theme.gradient[0]}, ${theme.gradient[1]})` }
                           : { background: theme.color }
                       }
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
-                        <p className="text-xs font-bold text-white truncate">{theme.name}</p>
+                        <p className="text-xs font-extrabold text-[#18181B] truncate">{theme.name}</p>
                         {theme.badge && (
-                          <span className="text-[9px] bg-rose-600 px-1 rounded text-white font-bold flex-shrink-0">
-                            AI
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded-full border border-[#18181B] font-bold flex-shrink-0 ${theme.isCustom ? "bg-[#169C5B] text-white" : "bg-[#F59E0B] text-[#18181B]"}`}>
+                            {theme.isCustom ? "Kustom" : "Ilustrasi"}
                           </span>
                         )}
                       </div>
-                      <p className="text-[10px] text-gray-400 capitalize">
-                        {theme.category === "ai_art" ? "✨ Ilustrasi AI" : theme.category}
+                      <p className="text-[10px] text-[#52525B] font-semibold capitalize">
+                        {theme.category === "ai_art"
+                          ? "Ilustrasi"
+                          : theme.category === "custom"
+                          ? "Desain Saya"
+                          : theme.category}
                       </p>
                     </div>
                   </button>
                 ))}
               </div>
 
-              <div className="pt-4 border-t border-white/10 mt-3 flex items-center justify-between gap-3 flex-wrap">
-                <span className="text-xs text-gray-400">
-                  Tema aktif: <strong className="text-white">{selectedFrameTheme.name}</strong>
+              <div className="pt-4 border-t-2 border-[#18181B] mt-3 flex items-center justify-between gap-3 flex-wrap">
+                <span className="text-xs text-[#52525B] font-medium">
+                  Aktif: <strong className="text-[#18181B]">{selectedFrameTheme.name}</strong>
                 </span>
-                <div className="flex gap-2">
+                <div className="flex gap-2 flex-wrap">
+                  <button
+                    onClick={() => {
+                      setShowFrameDrawer(false);
+                      setShowCustomFrameModal(true);
+                    }}
+                    className="btn-tactile-sm px-4 py-2 bg-[#1A75D2] hover:bg-[#155EB0] text-white rounded-full text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Plus size={14} /> Tambah Desain
+                  </button>
                   <button
                     onClick={() => {
                       setShowFrameDrawer(false);
                       navigate("/photostrip");
                     }}
-                    className="px-4 py-2.5 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                    className="btn-tactile-sm px-4 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-full text-xs font-bold flex items-center gap-1.5"
                   >
-                    <Sparkles size={14} className="text-amber-400" /> Buka Studio Lengkap
+                    <Sparkles size={14} className="text-[#F59E0B]" /> Buka Studio Lengkap
                   </button>
                   <button
                     onClick={() => setShowFrameDrawer(false)}
-                    className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-colors shadow-sm"
+                    className="btn-tactile-sm px-5 py-2 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full text-xs font-extrabold"
                   >
                     Gunakan Bingkai Ini
                   </button>
@@ -2111,6 +2392,31 @@ export default function CameraPage() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* ── QR Download Modal for Captured Photos (Webcam / DSLR / HP) ── */}
+      <QrDownloadModal
+        open={showQrModal}
+        onClose={() => setShowQrModal(false)}
+        initialIndex={qrInitialIndex}
+        title="Unduh Foto Jepretan ke HP"
+        items={capturedPhotos.map((img, i) => ({
+          id: `cam-shot-${i}`,
+          label: `Foto ${i + 1}`,
+          image: img,
+          kind: "photo",
+        }))}
+      />
+
+      {/* ── Custom Frame Builder Modal ── */}
+      <CustomFrameModal
+        open={showCustomFrameModal}
+        onClose={() => setShowCustomFrameModal(false)}
+        onCreated={(theme) => {
+          dispatch({ type: "ADD_CUSTOM_FRAME", payload: theme });
+          setSelectedFrameTheme(theme);
+          dispatch({ type: "SET_FRAME", payload: { color: theme.color, themeId: theme.id } });
+        }}
+      />
     </motion.div>
   );
 }

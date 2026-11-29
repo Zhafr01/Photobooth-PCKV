@@ -141,3 +141,144 @@ export const getAnalysis = async (image: string): Promise<AnalysisResponse> => {
     spectrum_image: clientRes.spectrum_image || "",
   };
 };
+
+/**
+ * Check if a hardware DSLR (e.g. Sony A6000) is connected via USB.
+ * NOTE: Always points to local machine (127.0.0.1:8000) where USB cable is physically plugged in!
+ */
+export const checkDslrStatus = async (): Promise<{ connected: boolean; model?: string }> => {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3000);
+    const res = await fetch(`http://127.0.0.1:8000/api/dslr/status`, { signal: controller.signal });
+    clearTimeout(timeoutId);
+    if (res.ok) {
+      return await res.json();
+    }
+    return { connected: false };
+  } catch {
+    return { connected: false };
+  }
+};
+
+/**
+ * Trigger hardware shutter on the connected DSLR and return high-res base64.
+ * NOTE: Always points to local machine (127.0.0.1:8000) where USB cable is physically plugged in!
+ */
+export const captureDslrPhoto = async (): Promise<{ success: boolean; image?: string; error?: string }> => {
+  try {
+    const controller = new AbortController();
+    // Shutter capture + transfer takes ~2-5s
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const res = await fetch(`http://127.0.0.1:8000/api/dslr/capture`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (res.ok) {
+      return await res.json();
+    }
+    return { success: false, error: `HTTP ${res.status}` };
+  } catch (err: any) {
+    return { success: false, error: err?.message || "DSLR capture failed" };
+  }
+};
+
+export const PUBLIC_APP_URL = "https://zhafr01.github.io/Photobooth-PCKV/";
+
+/**
+ * Resize overly large images (e.g. 24MP DSLR JPEG) to <= 1600px PNG before cloud upload
+ * so Render free tier stays fast and responsive.
+ */
+async function prepareImageForUpload(rawBase64OrDataUri: string): Promise<string> {
+  const src = rawBase64OrDataUri.startsWith("data:")
+    ? rawBase64OrDataUri
+    : `data:image/png;base64,${rawBase64OrDataUri}`;
+
+  // Always normalize JPEG / huge images into clean <= 1600px PNG so /api/download serves valid PNG bytes
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => {
+      const maxDim = 1600;
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const needsResize = Math.max(w, h) > maxDim;
+      const isAlreadyPng = rawBase64OrDataUri.startsWith("data:image/png") || rawBase64OrDataUri.startsWith("iVBOR");
+
+      if (!needsResize && isAlreadyPng) {
+        resolve(rawBase64OrDataUri.includes(",") ? rawBase64OrDataUri.split(",", 2)[1] : rawBase64OrDataUri);
+        return;
+      }
+
+      const scale = needsResize ? maxDim / Math.max(w, h) : 1;
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        resolve(rawBase64OrDataUri.includes(",") ? rawBase64OrDataUri.split(",", 2)[1] : rawBase64OrDataUri);
+        return;
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL("image/png").split(",")[1]);
+    };
+    img.onerror = () => {
+      resolve(rawBase64OrDataUri.includes(",") ? rawBase64OrDataUri.split(",", 2)[1] : rawBase64OrDataUri);
+    };
+    img.src = src;
+  });
+}
+
+/**
+ * Build a smartphone-scannable download URL for a cloud-uploaded photo or photostrip.
+ * When running on localhost with a remote API (e.g. Render), uses the public GitHub Pages URL
+ * so any smartphone can scan & download cleanly without failing on localhost.
+ */
+export function buildQrDownloadUrl(key: string, kind: "strip" | "photo" = "strip"): string {
+  const isLocalhost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+  const apiIsRemote = /^https?:\/\//.test(API_URL) && !/localhost|127\.0\.0\.1/.test(API_URL);
+
+  const baseAppUrl =
+    isLocalhost && apiIsRemote
+      ? PUBLIC_APP_URL
+      : (() => {
+          const cleanPath = window.location.pathname.endsWith("/")
+            ? window.location.pathname
+            : `${window.location.pathname}/`;
+          return `${window.location.origin}${cleanPath}`;
+        })();
+
+  return `${baseAppUrl}#/download?key=${encodeURIComponent(key)}&type=${kind}`;
+}
+
+/** Upload an image (and optional GIF) to the backend /api/upload endpoint and return its download key & URL. */
+export async function uploadForQrDownload(
+  imageBase64OrDataUri: string,
+  kind: "strip" | "photo" = "photo",
+  gifDataUri?: string | null
+): Promise<{ key: string; downloadUrl: string }> {
+  const cleanImage = await prepareImageForUpload(imageBase64OrDataUri);
+  const body: { image: string; gif?: string } = { image: cleanImage };
+  if (gifDataUri) body.gif = gifDataUri;
+
+  const res = await fetch(`${API_URL}/api/upload`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30000),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Upload gagal (HTTP ${res.status})`);
+  }
+  const data = (await res.json()) as { key: string };
+  return {
+    key: data.key,
+    downloadUrl: buildQrDownloadUrl(data.key, kind),
+  };
+}

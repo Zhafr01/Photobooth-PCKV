@@ -1,16 +1,24 @@
 export interface FrameTheme {
   id: string;
   name: string;
-  category: "ai_art" | "klasik" | "pastel" | "gradient" | "vintage" | "pattern";
+  category: "ai_art" | "klasik" | "pastel" | "gradient" | "vintage" | "pattern" | "custom";
   type: "image" | "solid" | "gradient" | "pattern" | "film";
   color: string;
   imageUrl?: string;
+  imageLayer?: "background" | "overlay";
+  isCustom?: boolean;
   badge?: string;
   gradient?: [string, string];
   pattern?: "polka" | "checker" | "grid" | "hearts";
   textColor?: string;
   borderColor?: string;
   hasDoubleBorder?: boolean;
+}
+
+/** Resolve built-in relative asset paths and user-uploaded data/blob/http URLs safely. */
+export function resolveThemeImageUrl(url: string): string {
+  if (/^(data:|blob:|https?:\/\/|\/)/.test(url)) return url;
+  return `${import.meta.env.BASE_URL}${url}`;
 }
 
 export const FRAME_THEMES: FrameTheme[] = [

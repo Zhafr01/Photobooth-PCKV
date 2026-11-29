@@ -8,9 +8,7 @@ import {
 } from "lucide-react";
 import QRCode from "qrcode";
 import gifshot from "gifshot";
-import { getApiUrl } from "../services/api";
-
-const API_URL = getApiUrl();
+import { uploadForQrDownload } from "../services/api";
 
 type ResultTab = "photostrip" | "gif" | "video" | "qr";
 
@@ -21,10 +19,12 @@ export default function ResultPage() {
   const [activeTab, setActiveTab] = useState<ResultTab>("photostrip");
   const [gifUrl, setGifUrl] = useState<string | null>(state.sessionGifResult);
   const [gifGenerating, setGifGenerating] = useState(false);
+  const [qrSourceIndex, setQrSourceIndex] = useState<"strip" | number>("strip");
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>("");
   const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "ready" | "error">("idle");
   const [downloadPageUrl, setDownloadPageUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const qrCacheRef = useRef<Record<string, { qr: string; url: string }>>({});
 
   const result = state.photostripResult;
   const photos = state.filteredPhotos.length > 0 ? state.filteredPhotos : state.capturedPhotos;
@@ -115,43 +115,43 @@ export default function ResultPage() {
     }
   }, [photos, sessionKey, dispatch]);
 
-  // 2. Upload photostrip to cloud backend → generate QR Code pointing to smartphone download URL
-  const uploadToCloud = useCallback(async () => {
-    if (!result) return;
+  // 2. Upload selected media (photostrip or individual photo) to cloud backend → generate QR Code
+  const uploadToCloud = useCallback(async (force = false) => {
+    const targetImage = qrSourceIndex === "strip" ? result : photos[qrSourceIndex];
+    if (!targetImage) return;
+
+    const cacheKey = `${qrSourceIndex}:${targetImage.slice(0, 48)}:${qrSourceIndex === "strip" && gifUrl ? "gif" : "nogif"}`;
+    if (!force && qrCacheRef.current[cacheKey]) {
+      setDownloadPageUrl(qrCacheRef.current[cacheKey].url);
+      setQrCodeDataUrl(qrCacheRef.current[cacheKey].qr);
+      setUploadStatus("ready");
+      return;
+    }
+
     setUploadStatus("uploading");
     setQrCodeDataUrl("");
 
     try {
-      const body: { image: string; gif?: string } = { image: result };
-      if (gifUrl) body.gif = gifUrl;
+      const { downloadUrl } = await uploadForQrDownload(
+        targetImage,
+        qrSourceIndex === "strip" ? "strip" : "photo",
+        qrSourceIndex === "strip" ? gifUrl : null
+      );
+      setDownloadPageUrl(downloadUrl);
 
-      const res = await fetch(`${API_URL}/api/upload`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(25000), // Render free tier cold-start may take up to 25s
-      });
-
-      if (!res.ok) throw new Error(`Upload failed: status ${res.status}`);
-      const data = (await res.json()) as { key: string };
-      const cleanPath = window.location.pathname.endsWith("/")
-        ? window.location.pathname
-        : `${window.location.pathname}/`;
-      const dlUrl = `${window.location.origin}${cleanPath}#/download?key=${data.key}`;
-      setDownloadPageUrl(dlUrl);
-
-      const qr = await QRCode.toDataURL(dlUrl, {
+      const qr = await QRCode.toDataURL(downloadUrl, {
         margin: 1,
         width: 256,
-        color: { dark: "#0f172a", light: "#ffffff" },
+        color: { dark: "#18181B", light: "#ffffff" },
       });
+      qrCacheRef.current[cacheKey] = { qr, url: downloadUrl };
       setQrCodeDataUrl(qr);
       setUploadStatus("ready");
     } catch (err) {
       console.error("Upload to backend failed:", err);
       setUploadStatus("error");
     }
-  }, [result, gifUrl]);
+  }, [result, gifUrl, photos, qrSourceIndex]);
 
   useEffect(() => {
     uploadToCloud();
@@ -161,7 +161,7 @@ export default function ResultPage() {
     if (!result) return;
     const link = document.createElement("a");
     link.href = `data:image/png;base64,${result}`;
-    link.download = `photobooth-strip-${Date.now()}.png`;
+    link.download = `instantphoto-strip-${Date.now()}.png`;
     link.click();
   };
 
@@ -169,7 +169,7 @@ export default function ResultPage() {
     if (!gifUrl) return;
     const link = document.createElement("a");
     link.href = gifUrl;
-    link.download = `photobooth-boomerang-${Date.now()}.gif`;
+    link.download = `instantphoto-boomerang-${Date.now()}.gif`;
     link.click();
   };
 
@@ -177,7 +177,7 @@ export default function ResultPage() {
     if (!sessionVideo) return;
     const link = document.createElement("a");
     link.href = sessionVideo;
-    link.download = `photobooth-video-${Date.now()}.webm`;
+    link.download = `instantphoto-video-${Date.now()}.webm`;
     link.click();
   };
 
@@ -193,74 +193,82 @@ export default function ResultPage() {
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      className="min-h-[calc(100vh-56px)] bg-[#FAF7F2] flex flex-col items-center justify-start p-6 gap-5"
+      className="min-h-[calc(100dvh-56px)] paper-grid text-[#18181B] flex flex-col items-center justify-start p-4 sm:p-6 gap-4 sm:gap-5"
     >
       <div className="text-center">
-        <h1 className="text-3xl font-black text-gray-900 font-serif mb-1">
+        <h1 className="text-2xl sm:text-3xl font-black text-[#18181B] mb-1">
           Photostrip Siap!
         </h1>
-        <p className="text-gray-500 text-sm">Hasil sesi foto Anda siap diunduh, dicetak, atau disimpan ke smartphone</p>
+        <p className="text-[#52525B] text-xs sm:text-sm font-medium">Hasil sesi foto Anda siap diunduh, dicetak, atau disimpan ke smartphone</p>
       </div>
 
       {/* Tabs Output Media (Foto, GIF, Video, QR Code) */}
-      <div className="flex flex-wrap gap-2 justify-center bg-white p-1.5 rounded-2xl border border-gray-200 shadow-xs">
+      <div className="flex flex-wrap gap-1.5 sm:gap-2 justify-center bg-[#FFFDF7] p-1.5 rounded-full border-2 border-[#18181B] shadow-[3px_3px_0_#18181B] w-full max-w-xl">
         <button
           onClick={() => setActiveTab("photostrip")}
-          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-            activeTab === "photostrip" ? "bg-rose-600 text-white shadow-xs" : "text-gray-600 hover:bg-gray-100"
+          className={`flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-full text-[11px] sm:text-xs font-extrabold transition-all border-2 ${
+            activeTab === "photostrip"
+              ? "bg-[#F59E0B] text-[#18181B] border-[#18181B] shadow-[2px_2px_0_#18181B]"
+              : "border-transparent text-[#52525B] hover:text-[#18181B]"
           }`}
         >
-          <Image size={15} /> Photostrip (PNG)
+          <Image size={14} /> Photostrip
         </button>
 
         <button
           onClick={() => setActiveTab("gif")}
-          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-            activeTab === "gif" ? "bg-rose-600 text-white shadow-xs" : "text-gray-600 hover:bg-gray-100"
+          className={`flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-full text-[11px] sm:text-xs font-extrabold transition-all border-2 ${
+            activeTab === "gif"
+              ? "bg-[#F59E0B] text-[#18181B] border-[#18181B] shadow-[2px_2px_0_#18181B]"
+              : "border-transparent text-[#52525B] hover:text-[#18181B]"
           }`}
         >
-          <Film size={15} /> GIF Boomerang
+          <Film size={14} /> GIF
         </button>
 
         {sessionVideo && (
           <button
             onClick={() => setActiveTab("video")}
-            className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-              activeTab === "video" ? "bg-rose-600 text-white shadow-xs" : "text-gray-600 hover:bg-gray-100"
+            className={`flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-full text-[11px] sm:text-xs font-extrabold transition-all border-2 ${
+              activeTab === "video"
+                ? "bg-[#F59E0B] text-[#18181B] border-[#18181B] shadow-[2px_2px_0_#18181B]"
+                : "border-transparent text-[#52525B] hover:text-[#18181B]"
             }`}
           >
-            <Video size={15} /> Video Sesi
+            <Video size={14} /> Video
           </button>
         )}
 
         <button
           onClick={() => setActiveTab("qr")}
-          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-            activeTab === "qr" ? "bg-rose-600 text-white shadow-xs" : "text-gray-600 hover:bg-gray-100"
+          className={`flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-full text-[11px] sm:text-xs font-extrabold transition-all border-2 ${
+            activeTab === "qr"
+              ? "bg-[#1A75D2] text-white border-[#18181B] shadow-[2px_2px_0_#18181B]"
+              : "border-transparent text-[#52525B] hover:text-[#18181B]"
           }`}
         >
-          <QrCode size={15} /> Scan ke HP (QR)
+          <QrCode size={14} /> Scan QR (HP)
         </button>
       </div>
 
       {/* Main Preview Display Card */}
-      <div className="bg-white rounded-3xl shadow-md p-6 max-w-2xl w-full border border-gray-200 flex flex-col items-center">
+      <div className="studio-card rounded-2xl p-4 sm:p-6 max-w-2xl w-full flex flex-col items-center">
         {activeTab === "photostrip" && (
           <>
             {result ? (
               <img
                 src={`data:image/png;base64,${result}`}
                 alt="Photostrip Final"
-                className="w-full max-h-[70vh] object-contain rounded-xl shadow-xs"
+                className="w-full max-h-[70vh] object-contain rounded-xl"
                 style={{ imageRendering: "auto" }}
               />
             ) : (
-              <p className="text-gray-400 py-12 text-center text-sm">Photostrip belum dibuat.</p>
+              <p className="text-[#52525B] py-12 text-center text-sm font-medium">Photostrip belum dibuat.</p>
             )}
-            <div className="mt-5 w-full flex flex-col sm:flex-row gap-2">
+            <div className="mt-5 w-full flex flex-col sm:flex-row gap-2.5">
               <button
                 onClick={handleDownloadPNG}
-                className="flex-1 flex items-center justify-center gap-2 py-3 bg-rose-600 text-white rounded-xl font-semibold text-sm hover:bg-rose-700 active:scale-95 transition-all shadow"
+                className="btn-tactile flex-1 flex items-center justify-center gap-2 py-3 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full font-extrabold text-sm"
               >
                 <Download size={18} /> Unduh PNG (300 DPI)
               </button>
@@ -269,15 +277,15 @@ export default function ResultPage() {
                   onClick={async () => {
                     try {
                       const blob = await (await fetch(`data:image/png;base64,${result}`)).blob();
-                      const file = new File([blob], `pckv-photostrip-${Date.now()}.png`, { type: "image/png" });
+                      const file = new File([blob], `instantphoto-strip-${Date.now()}.png`, { type: "image/png" });
                       if (navigator.canShare?.({ files: [file] })) {
-                        await navigator.share({ files: [file], title: "PCKV Photostrip" });
+                        await navigator.share({ files: [file], title: "Instant Photo Strip" });
                       } else {
                         handleDownloadPNG();
                       }
                     } catch { handleDownloadPNG(); }
                   }}
-                  className="flex items-center justify-center gap-2 py-3 px-4 bg-white border border-rose-300 text-rose-700 rounded-xl font-semibold text-sm hover:bg-rose-50 active:scale-95 transition-all shadow-xs"
+                  className="btn-tactile flex items-center justify-center gap-2 py-3 px-5 bg-[#1A75D2] hover:bg-[#155EB0] text-white rounded-full font-bold text-sm"
                 >
                   <Smartphone size={16} /> Bagikan ke HP
                 </button>
@@ -289,19 +297,19 @@ export default function ResultPage() {
         {activeTab === "gif" && (
           <>
             {gifGenerating ? (
-              <div className="py-20 flex flex-col items-center gap-3 text-gray-500">
-                <div className="w-8 h-8 border-4 border-rose-600 border-t-transparent rounded-full animate-spin" />
-                <p className="text-xs font-medium">Merangkai GIF Boomerang dari kumpulan pose...</p>
+              <div className="py-20 flex flex-col items-center gap-3 text-[#52525B]">
+                <div className="w-8 h-8 border-4 border-[#1A75D2] border-t-transparent rounded-full animate-spin" />
+                <p className="text-xs font-bold">Merangkai GIF Boomerang dari kumpulan pose...</p>
               </div>
             ) : gifUrl ? (
-              <img src={gifUrl} alt="GIF Boomerang" className="w-full rounded-xl shadow-xs" />
+              <img src={gifUrl} alt="GIF Boomerang" className="w-full rounded-xl border-2 border-[#18181B]" />
             ) : (
-              <p className="text-gray-400 py-12 text-center text-sm">Tidak dapat membuat GIF.</p>
+              <p className="text-[#52525B] py-12 text-center text-sm font-medium">Tidak dapat membuat GIF.</p>
             )}
             <button
               onClick={handleDownloadGIF}
               disabled={!gifUrl}
-              className="mt-5 w-full flex items-center justify-center gap-2 py-3 bg-rose-600 text-white rounded-xl font-semibold text-sm hover:bg-rose-700 active:scale-95 transition-all shadow disabled:opacity-40"
+              className="btn-tactile mt-5 w-full flex items-center justify-center gap-2 py-3 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full font-extrabold text-sm disabled:opacity-40"
             >
               <Download size={18} /> Unduh Animasi GIF
             </button>
@@ -315,11 +323,11 @@ export default function ResultPage() {
               controls
               autoPlay
               loop
-              className="w-full rounded-xl bg-black shadow-xs max-h-[50vh]"
+              className="w-full rounded-xl bg-black border-2 border-[#18181B] max-h-[50vh]"
             />
             <button
               onClick={handleDownloadVideo}
-              className="mt-5 w-full flex items-center justify-center gap-2 py-3 bg-rose-600 text-white rounded-xl font-semibold text-sm hover:bg-rose-700 active:scale-95 transition-all shadow"
+              className="btn-tactile mt-5 w-full flex items-center justify-center gap-2 py-3 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full font-extrabold text-sm"
             >
               <Download size={18} /> Unduh Video Sesi (WebM)
             </button>
@@ -328,26 +336,57 @@ export default function ResultPage() {
 
         {activeTab === "qr" && (
           <div className="flex flex-col items-center text-center py-2 max-w-sm w-full mx-auto">
+            {/* Target selector: Photostrip vs Individual Captured Shots */}
+            {photos.length > 0 && (
+              <div className="flex flex-wrap justify-center gap-1.5 mb-4 w-full">
+                {result && (
+                  <button
+                    onClick={() => setQrSourceIndex("strip")}
+                    className={`btn-tactile-sm px-3 py-1.5 rounded-full text-xs font-extrabold ${
+                      qrSourceIndex === "strip"
+                        ? "bg-[#F59E0B] text-[#18181B]"
+                        : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
+                    }`}
+                  >
+                    Photostrip
+                  </button>
+                )}
+                {photos.map((_, idx) => (
+                  <button
+                    key={idx}
+                    onClick={() => setQrSourceIndex(idx)}
+                    className={`btn-tactile-sm px-3 py-1.5 rounded-full text-xs font-extrabold ${
+                      qrSourceIndex === idx
+                        ? "bg-[#F59E0B] text-[#18181B]"
+                        : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
+                    }`}
+                  >
+                    Foto {idx + 1}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {uploadStatus === "uploading" && (
               <div className="py-12 flex flex-col items-center gap-3">
-                <div className="w-10 h-10 border-4 border-rose-600 border-t-transparent rounded-full animate-spin" />
-                <p className="text-sm font-bold text-gray-800">Menghubungkan ke Server Cloud...</p>
-                <p className="text-xs text-gray-500">Mempersiapkan link unduh foto untuk smartphone Anda</p>
+                <div className="w-10 h-10 border-4 border-[#1A75D2] border-t-transparent rounded-full animate-spin" />
+                <p className="text-sm font-extrabold text-[#18181B]">Menghubungkan ke Server Cloud...</p>
+                <p className="text-xs text-[#52525B]">Mempersiapkan link unduh foto untuk smartphone Anda</p>
               </div>
             )}
 
             {uploadStatus === "error" && (
               <div className="py-8 flex flex-col items-center gap-3 w-full">
-                <div className="w-12 h-12 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center">
+                <div className="w-12 h-12 bg-[#DF2B23]/15 border-2 border-[#18181B] text-[#DF2B23] rounded-2xl flex items-center justify-center">
                   <AlertCircle size={28} />
                 </div>
-                <p className="text-sm font-bold text-gray-800">Gagal Mengunggah ke Server Transfer</p>
-                <p className="text-xs text-gray-500 leading-relaxed max-w-xs">
+                <p className="text-sm font-extrabold text-[#18181B]">Gagal Mengunggah ke Server Transfer</p>
+                <p className="text-xs text-[#52525B] leading-relaxed max-w-xs">
                   Server cloud sedang bersiap atau koneksi terputus. Silakan klik tombol di bawah untuk mencoba kembali.
                 </p>
                 <button
-                  onClick={() => uploadToCloud()}
-                  className="mt-2 px-5 py-2.5 bg-rose-600 hover:bg-rose-700 active:scale-95 text-white rounded-xl text-xs font-bold transition-all shadow-md flex items-center gap-2"
+                  onClick={() => uploadToCloud(true)}
+                  className="btn-tactile-sm mt-2 px-5 py-2.5 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B] rounded-full text-xs font-extrabold flex items-center gap-2"
                 >
                   <RefreshCw size={14} /> Coba Unggah Lagi
                 </button>
@@ -356,39 +395,39 @@ export default function ResultPage() {
 
             {uploadStatus === "ready" && (
               <>
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-full text-xs font-bold mb-3 shadow-2xs">
-                  <CheckCircle2 size={14} /> QR Code Siap Discan
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#169C5B] border-2 border-[#18181B] text-white rounded-full text-xs font-bold mb-3 shadow-[2px_2px_0_#18181B]">
+                  <CheckCircle2 size={14} /> Siap Discan ({qrSourceIndex === "strip" ? "Photostrip" : `Foto ${qrSourceIndex + 1}`})
                 </div>
 
-                <div className="p-3 bg-white rounded-2xl border-2 border-emerald-500/20 shadow-md mb-3">
+                <div className="p-3 bg-white rounded-2xl border-2 border-[#18181B] shadow-[4px_4px_0_#18181B] mb-3">
                   {qrCodeDataUrl ? (
                     <img src={qrCodeDataUrl} alt="QR Code" className="w-52 h-52 rounded-lg" />
                   ) : (
-                    <p className="text-xs text-gray-400">Membuat QR...</p>
+                    <p className="text-xs text-[#52525B]">Membuat QR...</p>
                   )}
                 </div>
 
-                <p className="text-xs font-bold text-gray-800 flex items-center gap-1.5 mb-1">
-                  <Smartphone size={16} className="text-rose-600" /> Buka Kamera HP Anda
+                <p className="text-xs font-extrabold text-[#18181B] flex items-center gap-1.5 mb-1">
+                  <Smartphone size={16} className="text-[#1A75D2]" /> Buka Kamera HP Anda
                 </p>
-                <p className="text-[11px] text-gray-500 max-w-xs mb-3">
+                <p className="text-[11px] text-[#52525B] font-medium max-w-xs mb-3">
                   Arahkan kamera HP ke QR Code di atas. Ketuk link yang muncul untuk membuka dan menyimpan foto ke galeri smartphone.
                 </p>
 
                 {downloadPageUrl && (
-                  <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-xl px-3 py-1.5 max-w-xs w-full text-left shadow-2xs">
-                    <span className="text-[10px] text-gray-500 font-mono truncate flex-1">{downloadPageUrl}</span>
+                  <div className="flex items-center gap-2 bg-[#FBF5E6] border-2 border-[#18181B] rounded-xl px-3 py-1.5 max-w-xs w-full text-left">
+                    <span className="text-[10px] text-[#52525B] font-mono-tech truncate flex-1">{downloadPageUrl}</span>
                     <button
                       onClick={() => {
                         navigator.clipboard.writeText(downloadPageUrl);
                         setCopied(true);
                         setTimeout(() => setCopied(false), 2000);
                       }}
-                      className="text-[10px] text-rose-600 font-bold hover:underline flex items-center gap-1 flex-shrink-0"
+                      className="text-[10px] text-[#1A75D2] font-extrabold hover:underline flex items-center gap-1 flex-shrink-0"
                     >
                       {copied ? (
                         <>
-                          <Check size={11} className="text-emerald-600" /> Tersalin!
+                          <Check size={11} className="text-[#169C5B]" /> Tersalin!
                         </>
                       ) : (
                         <>
@@ -405,31 +444,31 @@ export default function ResultPage() {
       </div>
 
       {/* Action Footer Buttons (Cetak, Edit Ulang, Sesi Baru) */}
-      <div className="flex flex-wrap gap-3 justify-center">
+      <div className="flex flex-wrap gap-2.5 justify-center">
         <button
           onClick={handlePrint}
-          className="flex items-center gap-2 px-5 py-2.5 bg-white border border-gray-300 text-gray-800 rounded-xl text-xs font-semibold hover:border-gray-400 active:scale-95 transition-all"
+          className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-full text-xs font-bold"
         >
           <Printer size={16} /> Cetak Langsung (Print)
         </button>
 
         <button
           onClick={() => navigate("/photostrip")}
-          className="flex items-center gap-2 px-5 py-2.5 bg-white border border-rose-600 text-rose-600 rounded-xl text-xs font-semibold hover:bg-rose-50 active:scale-95 transition-all"
+          className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#1A75D2] hover:bg-[#155EB0] text-white rounded-full text-xs font-bold"
         >
-          <Edit3 size={16} /> Edit Posisi & Frame
+          <Edit3 size={16} /> Edit Posisi &amp; Frame
         </button>
 
         <button
           onClick={() => navigate("/gallery")}
-          className="flex items-center gap-2 px-5 py-2.5 bg-white border border-gray-300 text-gray-800 rounded-xl text-xs font-semibold hover:border-gray-400 active:scale-95 transition-all shadow-xs"
+          className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-full text-xs font-bold"
         >
-          <Image size={16} className="text-rose-600" /> Buka Galeri Sesi
+          <Image size={16} className="text-[#169C5B]" /> Buka Galeri Sesi
         </button>
 
         <button
           onClick={handleNewSession}
-          className="flex items-center gap-2 px-5 py-2.5 bg-gray-200 text-gray-700 rounded-xl text-xs font-semibold hover:bg-gray-300 active:scale-95 transition-all"
+          className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#F7E9C6] hover:bg-[#F59E0B] text-[#18181B] rounded-full text-xs font-bold"
         >
           <RefreshCw size={16} /> Sesi Baru
         </button>

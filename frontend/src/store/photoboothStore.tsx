@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useReducer, type ReactNode } from "react";
 import type { FilterChain, GalleryItem, PhotostripLayout, FrameStyle, Sticker } from "../types";
+import type { FrameTheme } from "../constants/frameThemes";
 
 export interface PhotoboothState {
   capturedPhotos: string[];
@@ -11,6 +12,7 @@ export interface PhotoboothState {
   photostripStickers: Sticker[];
   captionText: string;
   sessionGallery: GalleryItem[];
+  customFrames: FrameTheme[];
   photostripResult: string | null;
   sessionVideoUrl: string | null;
   sessionGifResult: string | null;
@@ -36,11 +38,34 @@ type Action =
   | { type: "ADD_GALLERY_ITEM"; payload: GalleryItem }
   | { type: "REMOVE_GALLERY_ITEM"; payload: string }
   | { type: "CLEAR_GALLERY" }
+  | { type: "ADD_CUSTOM_FRAME"; payload: FrameTheme }
+  | { type: "REMOVE_CUSTOM_FRAME"; payload: string }
   | { type: "SET_PHOTOSTRIP_RESULT"; payload: string | null }
   | { type: "SET_SESSION_VIDEO"; payload: string | null }
   | { type: "SET_SESSION_GIF"; payload: string | null }
   | { type: "SET_PHOTO_ADJUSTMENT"; payload: { zoom?: number; offsetX?: number; offsetY?: number } }
   | { type: "RESET" };
+
+const CUSTOM_FRAMES_STORAGE_KEY = "instaphoto_custom_frames";
+
+const getInitialCustomFrames = (): FrameTheme[] => {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FRAMES_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+};
+
+const saveCustomFrames = (frames: FrameTheme[]): boolean => {
+  try {
+    localStorage.setItem(CUSTOM_FRAMES_STORAGE_KEY, JSON.stringify(frames));
+    return true;
+  } catch (e) {
+    console.warn("Failed to persist custom frames (storage quota?):", e);
+    return false;
+  }
+};
 
 // Load & save gallery items to localStorage
 const getInitialGallery = (): GalleryItem[] => {
@@ -71,6 +96,7 @@ const initialState: PhotoboothState = {
   photostripStickers: [],
   captionText: "",
   sessionGallery: getInitialGallery(),
+  customFrames: getInitialCustomFrames(),
   photostripResult: null,
   sessionVideoUrl: null,
   sessionGifResult: null,
@@ -136,6 +162,16 @@ function reducer(state: PhotoboothState, action: Action): PhotoboothState {
       localStorage.removeItem("pckv_session_gallery");
       return { ...state, sessionGallery: [] };
     }
+    case "ADD_CUSTOM_FRAME": {
+      const updated = [action.payload, ...state.customFrames.filter((f) => f.id !== action.payload.id)];
+      saveCustomFrames(updated);
+      return { ...state, customFrames: updated };
+    }
+    case "REMOVE_CUSTOM_FRAME": {
+      const updated = state.customFrames.filter((f) => f.id !== action.payload);
+      saveCustomFrames(updated);
+      return { ...state, customFrames: updated };
+    }
     case "SET_PHOTOSTRIP_RESULT":
       return { ...state, photostripResult: action.payload };
     case "SET_SESSION_VIDEO":
@@ -150,7 +186,7 @@ function reducer(state: PhotoboothState, action: Action): PhotoboothState {
         photoOffsetY: action.payload.offsetY ?? state.photoOffsetY,
       };
     case "RESET":
-      return { ...initialState, sessionGallery: state.sessionGallery };
+      return { ...initialState, sessionGallery: state.sessionGallery, customFrames: state.customFrames };
     default:
       return state;
   }

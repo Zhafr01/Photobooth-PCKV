@@ -1,38 +1,150 @@
 @import "tailwindcss";
 
 :root {
-  --color-pink: #FFB6C1;
-  --color-cream: #FFF8F0;
-  --color-black: #1a1a1a;
-  --color-rose-gold: #B76E79;
-  --color-lavender: #E6E6FA;
+  --bg-cream: #FBF5E6;
+  --bg-surface: #FFFDF7;
+  --bg-panel: #F7E9C6;
+  --ink-charcoal: #18181B;
+  --ink-muted: #52525B;
+  --accent-marigold: #F59E0B;
+  --accent-cobalt: #1A75D2;
+  --accent-clover: #169C5B;
+  --accent-vermilion: #DF2B23;
+  color-scheme: light;
 }
 
 * {
   box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
 }
 
+html,
 body {
   margin: 0;
-  font-family: 'Inter', system-ui, -apple-system, sans-serif;
-  background-color: var(--color-cream);
-  color: var(--color-black);
+  font-family: 'Montserrat', 'Inter', system-ui, -apple-system, sans-serif;
+  background-color: var(--bg-cream);
+  color: var(--ink-charcoal);
+  overscroll-behavior-y: contain;
 }
 
 .font-serif-accent {
-  font-family: Georgia, 'Times New Roman', serif;
+  font-family: 'Playfair Display', Georgia, 'Times New Roman', serif;
 }
 
-/* Custom scrollbar */
+.font-mono-tech {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Warm Cream 24px Paper Grid */
+.paper-grid {
+  background-color: #FBF5E6;
+  background-image:
+    linear-gradient(to right, rgba(24, 24, 27, 0.055) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24, 24, 27, 0.055) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Sticker Outlined Display Title */
+.sticker-display {
+  color: #FFFDF7;
+  -webkit-text-stroke: 7px #18181B;
+  paint-order: stroke fill;
+  text-shadow: 4px 4px 0 #18181B;
+}
+
+@media (max-width: 640px) {
+  .sticker-display {
+    -webkit-text-stroke: 5px #18181B;
+    text-shadow: 3px 3px 0 #18181B;
+  }
+}
+
+/* Hard Offset Studio Shadows & Tactile Press Motion */
+.studio-card {
+  background-color: #FFFDF7;
+  border: 2px solid #18181B;
+  box-shadow: 4px 4px 0 #18181B;
+}
+
+.studio-card-sm {
+  background-color: #FFFDF7;
+  border: 2px solid #18181B;
+  box-shadow: 2px 2px 0 #18181B;
+}
+
+.btn-tactile {
+  border: 2px solid #18181B;
+  box-shadow: 3px 3px 0 #18181B;
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease;
+}
+
+.btn-tactile:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 4px 4px 0 #18181B;
+}
+
+.btn-tactile:active:not(:disabled) {
+  transform: translate(2.5px, 2.5px);
+  box-shadow: 0 0 0 #18181B;
+}
+
+.btn-tactile-sm {
+  border: 2px solid #18181B;
+  box-shadow: 2px 2px 0 #18181B;
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 130ms cubic-bezier(0.22, 1, 0.36, 1), background-color 130ms ease;
+}
+
+.btn-tactile-sm:hover:not(:disabled) {
+  transform: translate(-1px, -1px);
+  box-shadow: 3px 3px 0 #18181B;
+}
+
+.btn-tactile-sm:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 #18181B;
+}
+
+/* Vector Anchor Box Corners */
+.anchor-handle {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: #FFFDF7;
+  border: 2px solid #18181B;
+  z-index: 15;
+  transition: transform 180ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.anchor-group:hover .anchor-handle {
+  transform: scale(1.22);
+}
+
+@keyframes stampDrop {
+  0% { transform: scale(1.12) rotate(-3deg); opacity: 0.45; }
+  65% { transform: scale(0.97) rotate(0.8deg); opacity: 1; }
+  100% { transform: scale(1) rotate(0deg); opacity: 1; }
+}
+
+.animate-stamp-drop {
+  animation: stampDrop 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Custom cream & charcoal scrollbar */
 ::-webkit-scrollbar {
-  width: 6px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: #f1f1f1;
+  background: #F4EBD3;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--color-rose-gold);
-  border-radius: 3px;
+  background: #18181B;
+  border-radius: 999px;
+  border: 1px solid #FBF5E6;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #F59E0B;
 }
 
 /* Print styles */
