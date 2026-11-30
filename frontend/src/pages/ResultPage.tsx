@@ -4,13 +4,14 @@ import { useNavigate } from "react-router-dom";
 import { usePhotobooth } from "../store/photoboothStore";
 import {
   Download, Printer, RefreshCw, Edit3, Image, Video,
-  Film, QrCode, Smartphone, CheckCircle2, AlertCircle, Copy, Check
+  Film, QrCode, Smartphone, CheckCircle2, AlertCircle, Copy, Check, Images
 } from "lucide-react";
 import QRCode from "qrcode";
 import gifshot from "gifshot";
-import { uploadForQrDownload } from "../services/api";
+import { uploadForQrDownload, uploadPhotosBatchForQrDownload } from "../services/api";
 
 type ResultTab = "photostrip" | "gif" | "video" | "qr";
+type QrMode = "strip" | "all";
 
 export default function ResultPage() {
   const { state, dispatch } = usePhotobooth();
@@ -19,16 +20,18 @@ export default function ResultPage() {
   const [activeTab, setActiveTab] = useState<ResultTab>("photostrip");
   const [gifUrl, setGifUrl] = useState<string | null>(state.sessionGifResult);
   const [gifGenerating, setGifGenerating] = useState(false);
-  const [qrSourceIndex, setQrSourceIndex] = useState<"strip" | number>("strip");
+
+  const result = state.photostripResult;
+  const photos = state.filteredPhotos.length > 0 ? state.filteredPhotos : state.capturedPhotos;
+  const sessionVideo = state.sessionVideoUrl;
+  const [qrMode, setQrMode] = useState<QrMode>(() => (result ? "strip" : "all"));
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>("");
   const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "ready" | "error">("idle");
   const [downloadPageUrl, setDownloadPageUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
   const qrCacheRef = useRef<Record<string, { qr: string; url: string }>>({});
-
-  const result = state.photostripResult;
-  const photos = state.filteredPhotos.length > 0 ? state.filteredPhotos : state.capturedPhotos;
-  const sessionVideo = state.sessionVideoUrl;
+  const isDualStripLayout =
+    state.photostripLayout === "strip3" || state.photostripLayout === "strip4";
 
   const lastGenPhotosRef = useRef<string>("");
   const lastSavedStripRef = useRef<string>("");
@@ -115,12 +118,17 @@ export default function ResultPage() {
     }
   }, [photos, sessionKey, dispatch]);
 
-  // 2. Upload selected media (photostrip or individual photo) to cloud backend → generate QR Code
+  // 2. Upload selected media ("strip" = Photostrip + GIF, or "all" = All session photos) → generate 1 QR Code
   const uploadToCloud = useCallback(async (force = false) => {
-    const targetImage = qrSourceIndex === "strip" ? result : photos[qrSourceIndex];
-    if (!targetImage) return;
+    const activeMode: QrMode = qrMode === "strip" && result ? "strip" : "all";
+    if (activeMode === "strip" && !result) return;
+    if (activeMode === "all" && photos.length === 0) return;
 
-    const cacheKey = `${qrSourceIndex}:${targetImage.slice(0, 48)}:${qrSourceIndex === "strip" && gifUrl ? "gif" : "nogif"}`;
+    const cacheKey =
+      activeMode === "strip"
+        ? `strip:${result!.slice(0, 48)}:${gifUrl ? "gif" : "nogif"}`
+        : `all:${photos.length}:${photos.map((p) => p.slice(0, 20)).join("|")}`;
+
     if (!force && qrCacheRef.current[cacheKey]) {
       setDownloadPageUrl(qrCacheRef.current[cacheKey].url);
       setQrCodeDataUrl(qrCacheRef.current[cacheKey].qr);
@@ -132,26 +140,26 @@ export default function ResultPage() {
     setQrCodeDataUrl("");
 
     try {
-      const { downloadUrl } = await uploadForQrDownload(
-        targetImage,
-        qrSourceIndex === "strip" ? "strip" : "photo",
-        qrSourceIndex === "strip" ? gifUrl : null
-      );
-      setDownloadPageUrl(downloadUrl);
+      const targetUrl =
+        activeMode === "strip"
+          ? (await uploadForQrDownload(result!, "strip", gifUrl)).downloadUrl
+          : (await uploadPhotosBatchForQrDownload(photos)).downloadUrl;
 
-      const qr = await QRCode.toDataURL(downloadUrl, {
+      setDownloadPageUrl(targetUrl);
+
+      const qr = await QRCode.toDataURL(targetUrl, {
         margin: 1,
         width: 256,
         color: { dark: "#18181B", light: "#ffffff" },
       });
-      qrCacheRef.current[cacheKey] = { qr, url: downloadUrl };
+      qrCacheRef.current[cacheKey] = { qr, url: targetUrl };
       setQrCodeDataUrl(qr);
       setUploadStatus("ready");
     } catch (err) {
       console.error("Upload to backend failed:", err);
       setUploadStatus("error");
     }
-  }, [result, gifUrl, photos, qrSourceIndex]);
+  }, [result, gifUrl, photos, qrMode]);
 
   useEffect(() => {
     uploadToCloud();
@@ -184,30 +192,23 @@ export default function ResultPage() {
   const handlePrint = () => window.print();
 
   /**
-   * Cetak 4R (10×15 cm / 4×6 inch) — 1200×1800 px @ 300 DPI
-   * Jika strip lebar (landscape atau lebar > 500px): 2 strip berdampingan secara horizontal.
-   * Jika strip sempit (portrait / photostrip vertical): 2 strip berdampingan secara vertikal,
-   * masing-masing mengisi separuh 4R → ideal untuk photostrip 4-foto yang dicetak 2 per lembar.
+   * Cetak 4R (4×6 inch / 1200×1800 px @ 300 DPI):
+   * - Untuk layout strip tipis (`strip3` / `strip4` berasio ~1:3): dicetak 2 strip berdampingan dalam 1 lembar 4R.
+   * - Untuk frame grid besar (`singleCard` 1 foto, `grid2x2`, `grid2x2portrait`): dicetak 1 kali mengisi penuh kertas 4R.
    */
   const handlePrint4R = () => {
     if (!result) return;
     const stripDataUrl = `data:image/png;base64,${result}`;
     const img = new window.Image();
     img.onload = () => {
-      const SW = img.naturalWidth;   // strip width
-      const SH = img.naturalHeight;  // strip height
-      // 4R canvas = 1200 × 1800 px (landscape or portrait depending on strip)
-      const isWideStrip = SW > SH; // wide frame → landscape strip
-      let CW: number, CH: number;
-      if (isWideStrip) {
-        // Two strips stacked vertically on a 4R portrait sheet
-        CW = 1200;
-        CH = 1800;
-      } else {
-        // Two narrow strips side-by-side on a 4R portrait sheet
-        CW = 1200;
-        CH = 1800;
-      }
+      const SW = img.naturalWidth;
+      const SH = img.naturalHeight;
+      const shouldDoubleStrip = isDualStripLayout || SW / SH < 0.45;
+      const isLandscapeSheet = !shouldDoubleStrip && SW > SH;
+
+      const CW = isLandscapeSheet ? 1800 : 1200;
+      const CH = isLandscapeSheet ? 1200 : 1800;
+
       const canvas = document.createElement("canvas");
       canvas.width = CW;
       canvas.height = CH;
@@ -216,15 +217,8 @@ export default function ResultPage() {
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, CW, CH);
 
-      if (isWideStrip) {
-        // Wide strip: scale to fit full width, stack 2 vertically
-        const scale = CW / SW;
-        const scaledH = Math.round(SH * scale);
-        const yOffset = Math.round((CH - scaledH * 2) / 2);
-        ctx.drawImage(img, 0, yOffset, CW, scaledH);
-        ctx.drawImage(img, 0, yOffset + scaledH, CW, scaledH);
-      } else {
-        // Narrow strip: 2 strips side-by-side, each half of 4R width
+      if (shouldDoubleStrip) {
+        // Strip 3 atau 4 foto: 2 strip berdampingan mengisi penuh kertas 4R (masing-masing 600×1800)
         const colW = Math.floor(CW / 2);
         const scale = Math.min(colW / SW, CH / SH);
         const scaledW = Math.round(SW * scale);
@@ -233,20 +227,31 @@ export default function ResultPage() {
         const yPad = Math.round((CH - scaledH) / 2);
         ctx.drawImage(img, xPad, yPad, scaledW, scaledH);
         ctx.drawImage(img, colW + xPad, yPad, scaledW, scaledH);
+      } else {
+        // Kartu 1 Foto / Grid 2x2 / Grid 2x2 Potret: 1 kali mengisi penuh 1 lembar 4R
+        const scale = Math.min(CW / SW, CH / SH);
+        const scaledW = Math.round(SW * scale);
+        const scaledH = Math.round(SH * scale);
+        const xPad = Math.round((CW - scaledW) / 2);
+        const yPad = Math.round((CH - scaledH) / 2);
+        ctx.drawImage(img, xPad, yPad, scaledW, scaledH);
       }
 
-      // Open in new window and trigger print
+      const pageSizeCss = isLandscapeSheet ? "6in 4in landscape" : "4in 6in portrait";
+      const pageW = isLandscapeSheet ? "6in" : "4in";
+      const pageH = isLandscapeSheet ? "4in" : "6in";
+
       const dataUrl = canvas.toDataURL("image/png");
       const win = window.open("", "_blank");
       if (!win) return;
       win.document.write(`<!DOCTYPE html><html><head>
         <title>Cetak 4R – Instant Photo</title>
         <style>
-          @page { size: 4in 6in; margin: 0; }
+          @page { size: ${pageSizeCss}; margin: 0mm; }
           * { margin: 0; padding: 0; box-sizing: border-box; }
-          body { background: white; display: flex; align-items: center; justify-content: center;
-                 width: 4in; height: 6in; overflow: hidden; }
-          img { width: 4in; height: 6in; object-fit: contain; display: block; }
+          html, body { background: white; width: ${pageW}; height: ${pageH}; overflow: hidden; }
+          body { display: flex; align-items: center; justify-content: center; }
+          img { width: 100%; height: 100%; object-fit: contain; display: block; }
         </style>
       </head><body>
         <img src="${dataUrl}" />
@@ -410,34 +415,29 @@ export default function ResultPage() {
 
         {activeTab === "qr" && (
           <div className="flex flex-col items-center text-center py-2 max-w-sm w-full mx-auto">
-            {/* Target selector: Photostrip vs Individual Captured Shots */}
-            {photos.length > 0 && (
-              <div className="flex flex-wrap justify-center gap-1.5 mb-4 w-full">
-                {result && (
-                  <button
-                    onClick={() => setQrSourceIndex("strip")}
-                    className={`btn-tactile-sm px-3 py-1.5 rounded-full text-xs font-extrabold ${
-                      qrSourceIndex === "strip"
-                        ? "bg-[#F59E0B] text-[#18181B]"
-                        : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
-                    }`}
-                  >
-                    Photostrip
-                  </button>
-                )}
-                {photos.map((_, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => setQrSourceIndex(idx)}
-                    className={`btn-tactile-sm px-3 py-1.5 rounded-full text-xs font-extrabold ${
-                      qrSourceIndex === idx
-                        ? "bg-[#F59E0B] text-[#18181B]"
-                        : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
-                    }`}
-                  >
-                    Foto {idx + 1}
-                  </button>
-                ))}
+            {/* Target selector: Photostrip vs All Session Photos */}
+            {photos.length > 0 && result && (
+              <div className="flex flex-wrap justify-center gap-2 mb-4 w-full">
+                <button
+                  onClick={() => setQrMode("strip")}
+                  className={`btn-tactile-sm px-4 py-2 rounded-full text-xs font-extrabold ${
+                    qrMode === "strip"
+                      ? "bg-[#F59E0B] text-[#18181B]"
+                      : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
+                  }`}
+                >
+                  Photostrip
+                </button>
+                <button
+                  onClick={() => setQrMode("all")}
+                  className={`btn-tactile-sm flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-extrabold ${
+                    qrMode === "all"
+                      ? "bg-[#F59E0B] text-[#18181B]"
+                      : "bg-[#FBF5E6] text-[#52525B] hover:text-[#18181B]"
+                  }`}
+                >
+                  <Images size={13} /> Semua Foto ({photos.length})
+                </button>
               </div>
             )}
 
@@ -445,7 +445,11 @@ export default function ResultPage() {
               <div className="py-12 flex flex-col items-center gap-3">
                 <div className="w-10 h-10 border-4 border-[#1A75D2] border-t-transparent rounded-full animate-spin" />
                 <p className="text-sm font-extrabold text-[#18181B]">Menghubungkan ke Server Cloud...</p>
-                <p className="text-xs text-[#52525B]">Mempersiapkan link unduh foto untuk smartphone Anda</p>
+                <p className="text-xs text-[#52525B]">
+                  {qrMode === "all" && photos.length > 1
+                    ? `Mengunggah semua ${photos.length} foto untuk smartphone Anda`
+                    : "Mempersiapkan link unduh foto untuk smartphone Anda"}
+                </p>
               </div>
             )}
 
@@ -470,8 +474,22 @@ export default function ResultPage() {
             {uploadStatus === "ready" && (
               <>
                 <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-[#169C5B] border-2 border-[#18181B] text-white rounded-full text-xs font-bold mb-3 shadow-[2px_2px_0_#18181B]">
-                  <CheckCircle2 size={14} /> Siap Discan ({qrSourceIndex === "strip" ? "Photostrip" : `Foto ${qrSourceIndex + 1}`})
+                  <CheckCircle2 size={14} /> Siap Discan (
+                  {qrMode === "strip" && result ? "Photostrip" : `Semua Foto • ${photos.length} Foto`})
                 </div>
+
+                {qrMode === "all" && photos.length > 0 && (
+                  <div className="grid grid-cols-4 gap-1.5 w-full max-w-[240px] mb-3">
+                    {photos.slice(0, 4).map((p, idx) => (
+                      <img
+                        key={idx}
+                        src={p.startsWith("data:") ? p : `data:image/png;base64,${p}`}
+                        alt={`Foto ${idx + 1}`}
+                        className="w-full aspect-[4/3] object-cover rounded-lg border-2 border-[#18181B]"
+                      />
+                    ))}
+                  </div>
+                )}
 
                 <div className="p-3 bg-white rounded-2xl border-2 border-[#18181B] shadow-[4px_4px_0_#18181B] mb-3">
                   {qrCodeDataUrl ? (
@@ -531,7 +549,7 @@ export default function ResultPage() {
             onClick={handlePrint4R}
             className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#169C5B] hover:bg-[#117A47] text-white rounded-full text-xs font-bold"
           >
-            <Printer size={16} /> Cetak 4R (2 Strip)
+            <Printer size={16} /> {isDualStripLayout ? "Cetak 4R (2 Strip)" : "Cetak 4R (1 Lembar)"}
           </button>
         )}
 

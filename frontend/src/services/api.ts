@@ -274,28 +274,33 @@ async function prepareImageForUpload(rawBase64OrDataUri: string): Promise<string
   });
 }
 
+function getQrBaseAppUrl(): string {
+  const isLocalhost =
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+  const apiIsRemote = /^https?:\/\//.test(API_URL) && !/localhost|127\.0\.0\.1/.test(API_URL);
+
+  if (isLocalhost && apiIsRemote) {
+    return PUBLIC_APP_URL;
+  }
+  const cleanPath = window.location.pathname.endsWith("/")
+    ? window.location.pathname
+    : `${window.location.pathname}/`;
+  return `${window.location.origin}${cleanPath}`;
+}
+
 /**
  * Build a smartphone-scannable download URL for a cloud-uploaded photo or photostrip.
  * When running on localhost with a remote API (e.g. Render), uses the public GitHub Pages URL
  * so any smartphone can scan & download cleanly without failing on localhost.
  */
 export function buildQrDownloadUrl(key: string, kind: "strip" | "photo" = "strip"): string {
-  const isLocalhost =
-    typeof window !== "undefined" &&
-    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-  const apiIsRemote = /^https?:\/\//.test(API_URL) && !/localhost|127\.0\.0\.1/.test(API_URL);
+  return `${getQrBaseAppUrl()}#/download?key=${encodeURIComponent(key)}&type=${kind}`;
+}
 
-  const baseAppUrl =
-    isLocalhost && apiIsRemote
-      ? PUBLIC_APP_URL
-      : (() => {
-          const cleanPath = window.location.pathname.endsWith("/")
-            ? window.location.pathname
-            : `${window.location.pathname}/`;
-          return `${window.location.origin}${cleanPath}`;
-        })();
-
-  return `${baseAppUrl}#/download?key=${encodeURIComponent(key)}&type=${kind}`;
+/** Build a smartphone-scannable download URL containing all uploaded photo keys. */
+export function buildBatchQrDownloadUrl(keys: string[]): string {
+  return `${getQrBaseAppUrl()}#/download?keys=${encodeURIComponent(keys.join(","))}&type=photos`;
 }
 
 /** Upload an image (and optional GIF) to the backend /api/upload endpoint and return its download key & URL. */
@@ -322,5 +327,34 @@ export async function uploadForQrDownload(
   return {
     key: data.key,
     downloadUrl: buildQrDownloadUrl(data.key, kind),
+  };
+}
+
+/** Upload multiple captured/filtered photos in parallel and return a single batch QR download URL. */
+export async function uploadPhotosBatchForQrDownload(
+  images: string[]
+): Promise<{ keys: string[]; downloadUrl: string }> {
+  if (images.length === 0) {
+    throw new Error("Tidak ada foto untuk diunggah");
+  }
+  const results = await Promise.all(
+    images.map(async (img) => {
+      const cleanImage = await prepareImageForUpload(img);
+      const res = await fetch(`${API_URL}/api/upload`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: cleanImage }),
+        signal: AbortSignal.timeout(45000),
+      });
+      if (!res.ok) {
+        throw new Error(`Upload gagal (HTTP ${res.status})`);
+      }
+      const data = (await res.json()) as { key: string };
+      return data.key;
+    })
+  );
+  return {
+    keys: results,
+    downloadUrl: buildBatchQrDownloadUrl(results),
   };
 }

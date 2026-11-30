@@ -362,7 +362,6 @@ export default function CameraPage() {
   const [showFrameDrawer, setShowFrameDrawer] = useState(false);
   const [showCustomFrameModal, setShowCustomFrameModal] = useState(false);
   const [showQrModal, setShowQrModal] = useState(false);
-  const [qrInitialIndex, setQrInitialIndex] = useState(0);
   const [selectedFrameTheme, setSelectedFrameTheme] = useState<FrameTheme>(() => {
     const combined = [...state.customFrames, ...FRAME_THEMES];
     if (state.photostripFrame?.themeId) {
@@ -2212,11 +2211,10 @@ export default function CameraPage() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setQrInitialIndex(i);
                       setShowQrModal(true);
                     }}
                     className="absolute -bottom-1.5 -right-1.5 w-5 h-5 bg-[#1A75D2] border border-[#18181B] rounded-md text-white flex items-center justify-center shadow opacity-95 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
-                    title={`Scan QR unduh Foto #${i + 1} ke HP`}
+                    title="Scan QR unduh semua foto ke HP"
                   >
                     <QrCode size={10} />
                   </button>
@@ -2255,11 +2253,10 @@ export default function CameraPage() {
 
             <button
               onClick={() => {
-                setQrInitialIndex(Math.max(0, capturedPhotos.length - 1));
                 setShowQrModal(true);
               }}
               className="btn-tactile-sm flex items-center gap-1.5 px-3.5 py-2 bg-[#1A75D2] hover:bg-[#155EB0] rounded-full text-xs font-bold text-white"
-              title="Unduh foto yang sudah dijepret ke HP lewat QR Code"
+              title="Unduh semua foto yang sudah dijepret ke HP lewat QR Code"
             >
               <QrCode size={14} />
               <span>QR HP</span>
@@ -2452,18 +2449,24 @@ export default function CameraPage() {
         )}
       </AnimatePresence>
 
-      {/* ── QR Download Modal for Captured Photos (Webcam / DSLR / HP) ── */}
+      {/* ── QR Download Modal for Captured Photos (All Photos in 1 QR) ── */}
       <QrDownloadModal
         open={showQrModal}
         onClose={() => setShowQrModal(false)}
-        initialIndex={qrInitialIndex}
-        title="Unduh Foto Jepretan ke HP"
-        items={capturedPhotos.map((img, i) => ({
-          id: `cam-shot-${i}`,
-          label: `Foto ${i + 1}`,
-          image: img,
-          kind: "photo",
-        }))}
+        initialIndex={0}
+        title="Unduh Semua Foto ke HP"
+        items={
+          capturedPhotos.length > 0
+            ? [
+                {
+                  id: "cam-all-photos",
+                  label: `Semua Foto (${capturedPhotos.length})`,
+                  images: capturedPhotos,
+                  kind: "photos",
+                },
+              ]
+            : []
+        }
       />
 
       {/* ── Custom Frame Builder Modal ── */}

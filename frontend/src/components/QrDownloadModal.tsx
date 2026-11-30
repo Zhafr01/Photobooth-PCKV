@@ -4,13 +4,14 @@ import QRCode from "qrcode";
 import {
   QrCode, X, Smartphone, RefreshCw, AlertCircle, CheckCircle2, Copy, Check, Loader2
 } from "lucide-react";
-import { uploadForQrDownload } from "../services/api";
+import { uploadForQrDownload, uploadPhotosBatchForQrDownload } from "../services/api";
 
 export interface QrPhotoItem {
   id: string;
   label: string;
-  image: string; // raw base64 or data URI
-  kind?: "photo" | "strip";
+  image?: string; // raw base64 or data URI
+  images?: string[]; // batch photos
+  kind?: "photo" | "strip" | "photos";
   gif?: string | null;
 }
 
@@ -54,7 +55,11 @@ export default function QrDownloadModal({
 
   const generateQrForItem = useCallback(async (item: QrPhotoItem | undefined, forceRefresh = false) => {
     if (!item) return;
-    const cacheKey = `${item.id}:${item.image.slice(0, 48)}:${item.kind ?? "photo"}`;
+    const isBatchItem = Boolean(item.images && item.images.length > 0);
+    const cacheSig = isBatchItem
+      ? `${item.images!.length}:${item.images![0]?.slice(0, 24)}:${item.images![item.images!.length - 1]?.slice(0, 24)}`
+      : (item.image ?? "").slice(0, 48);
+    const cacheKey = `${item.id}:${cacheSig}:${item.kind ?? "photo"}`;
 
     if (!forceRefresh && cacheRef.current[cacheKey]) {
       setQrDataUrl(cacheRef.current[cacheKey].qrDataUrl);
@@ -69,15 +74,17 @@ export default function QrDownloadModal({
     setDownloadUrl("");
 
     try {
-      const res = await uploadForQrDownload(item.image, item.kind ?? "photo", item.gif);
-      const qr = await QRCode.toDataURL(res.downloadUrl, {
+      const targetUrl = isBatchItem
+        ? (await uploadPhotosBatchForQrDownload(item.images!)).downloadUrl
+        : (await uploadForQrDownload(item.image || "", item.kind === "strip" ? "strip" : "photo", item.gif)).downloadUrl;
+      const qr = await QRCode.toDataURL(targetUrl, {
         margin: 1,
         width: 260,
         color: { dark: "#18181B", light: "#FFFFFF" },
       });
-      cacheRef.current[cacheKey] = { qrDataUrl: qr, downloadUrl: res.downloadUrl };
+      cacheRef.current[cacheKey] = { qrDataUrl: qr, downloadUrl: targetUrl };
       setQrDataUrl(qr);
-      setDownloadUrl(res.downloadUrl);
+      setDownloadUrl(targetUrl);
       setStatus("ready");
     } catch (err: any) {
       console.error("QR upload failed:", err);
@@ -93,9 +100,9 @@ export default function QrDownloadModal({
 
   if (!open || items.length === 0) return null;
 
-  const previewSrc = currentItem?.image.startsWith("data:")
-    ? currentItem.image
-    : `data:image/png;base64,${currentItem?.image ?? ""}`;
+  const toSrc = (raw: string) => (raw.startsWith("data:") ? raw : `data:image/png;base64,${raw}`);
+  const batchImgs = currentItem?.images && currentItem.images.length > 0 ? currentItem.images : null;
+  const previewSrc = currentItem?.image ? toSrc(currentItem.image) : batchImgs ? toSrc(batchImgs[0]) : "";
 
   return (
     <AnimatePresence>
@@ -127,7 +134,8 @@ export default function QrDownloadModal({
           {items.length > 1 && (
             <div className="flex gap-2 overflow-x-auto pb-2 mb-3">
               {items.map((it, idx) => {
-                const thumbSrc = it.image.startsWith("data:") ? it.image : `data:image/png;base64,${it.image}`;
+                const thumbRaw = it.image || it.images?.[0] || "";
+                const thumbSrc = toSrc(thumbRaw);
                 const active = idx === selectedIndex;
                 return (
                   <button
@@ -182,11 +190,24 @@ export default function QrDownloadModal({
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-center justify-center gap-3 mb-3 w-full">
-                  <img
-                    src={previewSrc}
-                    alt={currentItem?.label}
-                    className="w-24 h-24 sm:w-28 sm:h-28 object-cover rounded-xl border-2 border-[#18181B] shadow-[2px_2px_0_#18181B]"
-                  />
+                  {batchImgs && batchImgs.length > 1 ? (
+                    <div className="grid grid-cols-2 gap-1.5 w-28 sm:w-32">
+                      {batchImgs.slice(0, 4).map((bimg, bi) => (
+                        <img
+                          key={bi}
+                          src={toSrc(bimg)}
+                          alt={`Foto ${bi + 1}`}
+                          className="w-full aspect-[4/3] object-cover rounded-lg border-2 border-[#18181B]"
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <img
+                      src={previewSrc}
+                      alt={currentItem?.label}
+                      className="w-24 h-24 sm:w-28 sm:h-28 object-cover rounded-xl border-2 border-[#18181B] shadow-[2px_2px_0_#18181B]"
+                    />
+                  )}
                   {/* Keep crisp white QR background for reliable camera scanning */}
                   <div className="p-2.5 bg-white rounded-xl border-2 border-[#18181B] shadow-[3px_3px_0_#18181B]">
                     {qrDataUrl && <img src={qrDataUrl} alt="QR Code Unduh" className="w-44 h-44 rounded-md" />}
