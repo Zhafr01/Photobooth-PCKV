@@ -1047,39 +1047,44 @@ export default function CameraPage() {
 
   /* ── 5. Capture Photo ── */
   const capturePhoto = useCallback(async () => {
+    const commitCapturedPhoto = (b64: string, flashMs: number) => {
+      // Capture retake index synchronously before resetting the ref so React's async state updater reads the intended slot.
+      const targetRetakeIdx = retakeIndexRef.current;
+      retakeIndexRef.current = null;
+      setRetakeIndex(null);
+
+      setFlash(true);
+      setTimeout(() => setFlash(false), flashMs);
+
+      setCapturedPhotos((prev) => {
+        if (targetRetakeIdx !== null && targetRetakeIdx >= 0 && targetRetakeIdx < prev.length) {
+          const next = [...prev];
+          next[targetRetakeIdx] = b64;
+          return next;
+        }
+        return [...prev, b64];
+      });
+
+      dispatch({
+        type: "ADD_GALLERY_ITEM",
+        payload: {
+          id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          thumbnail: b64,
+          fullImage: b64,
+          createdAt: new Date().toISOString(),
+          filters: liveFilter !== "normal" ? [{ id: liveFilter, filterType: liveFilter, params: {} }] : [],
+          itemType: "photo",
+        },
+      });
+    };
+
     // ── Hybrid Mode: Trigger hardware shutter on Sony A6000 / Canon T5 via USB ──
     if (hybridMode && dslrConnected) {
       setIsCapturingDslr(true);
       try {
         const dslrRes = await captureDslrPhoto();
         if (dslrRes.success && dslrRes.image) {
-          const b64 = dslrRes.image;
-          setFlash(true);
-          setTimeout(() => setFlash(false), 220);
-
-          setCapturedPhotos((prev) => {
-            const idx = retakeIndexRef.current;
-            if (idx !== null && idx >= 0 && idx < prev.length) {
-              const next = [...prev];
-              next[idx] = b64;
-              return next;
-            }
-            return [...prev, b64];
-          });
-          setRetakeIndex(null);
-          retakeIndexRef.current = null;
-
-          dispatch({
-            type: "ADD_GALLERY_ITEM",
-            payload: {
-              id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-              thumbnail: b64,
-              fullImage: b64,
-              createdAt: new Date().toISOString(),
-              filters: liveFilter !== "normal" ? [{ id: liveFilter, filterType: liveFilter, params: {} }] : [],
-              itemType: "photo",
-            },
-          });
+          commitCapturedPhoto(dslrRes.image, 220);
           setIsCapturingDslr(false);
           return;
         } else {
@@ -1093,33 +1098,7 @@ export default function CameraPage() {
 
     const b64 = captureCurrentFrameBase64();
     if (!b64) return;
-
-    setFlash(true);
-    setTimeout(() => setFlash(false), 180);
-
-    setCapturedPhotos((prev) => {
-      const idx = retakeIndexRef.current;
-      if (idx !== null && idx >= 0 && idx < prev.length) {
-        const next = [...prev];
-        next[idx] = b64;
-        return next;
-      }
-      return [...prev, b64];
-    });
-    setRetakeIndex(null);
-    retakeIndexRef.current = null;
-
-    dispatch({
-      type: "ADD_GALLERY_ITEM",
-      payload: {
-        id: `photo-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        thumbnail: b64,
-        fullImage: b64,
-        createdAt: new Date().toISOString(),
-        filters: liveFilter !== "normal" ? [{ id: liveFilter, filterType: liveFilter, params: {} }] : [],
-        itemType: "photo",
-      },
-    });
+    commitCapturedPhoto(b64, 180);
   }, [captureCurrentFrameBase64, liveFilter, dispatch, hybridMode, dslrConnected]);
 
   /* ── 6. Video Recording ── */
@@ -1233,7 +1212,7 @@ export default function CameraPage() {
         clearInterval(id);
         setCountdown(null);
         capturePhoto();
-        if (capturedPhotos.length + 1 >= targetCount) stopRecordingVideo();
+        if (!isRetakeMode && capturedPhotos.length + 1 >= targetCount) stopRecordingVideo();
       } else {
         setCountdown(c);
       }
