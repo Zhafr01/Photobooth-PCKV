@@ -18,7 +18,7 @@ import QrDownloadModal from "../components/QrDownloadModal";
 import CustomFrameModal from "../components/CustomFrameModal";
 
 // Color/screen overlay filter — applied independently on top of AI face filter
-type ColorFilter = "normal" | "bw" | "vintage" | "dreamy" | "vignette";
+type ColorFilter = "normal" | "bw" | "vintage" | "dreamy" | "vignette" | "negative" | "pixel8bit" | "poster";
 // Face AI filter — requires MediaPipe face tracking
 type FaceFilter = "none" | "face_blur_bg" | "face_soft_blur" | "face_beauty" | "face_funny" | "face_spotlight";
 // Legacy combined type (kept for applyLiveFilter signature compatibility)
@@ -26,6 +26,8 @@ type LiveFilter = ColorFilter | Exclude<FaceFilter, "none">;
 type Mode = "single" | "burst3" | "burst4" | "quick";
 
 const FACE_FILTERS: LiveFilter[] = ["face_blur_bg", "face_soft_blur", "face_beauty", "face_funny", "face_spotlight"];
+// Color filters that require per-pixel live canvas processing in camera preview
+const CANVAS_COLOR_FILTERS: ColorFilter[] = ["pixel8bit", "poster"];
 
 function applyLiveFilter(
   ctx: CanvasRenderingContext2D,
@@ -68,6 +70,44 @@ function applyLiveFilter(
         d[idx + 1] *= factor;
         d[idx + 2] *= factor;
       }
+    }
+  } else if (filter === "negative") {
+    // Film negative inversion: s = 255 - r
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = 255 - d[i];
+      d[i + 1] = 255 - d[i + 1];
+      d[i + 2] = 255 - d[i + 2];
+    }
+  } else if (filter === "pixel8bit") {
+    // Mosaic pixelation + 8-bit palette quantization with resolution-proportional block size
+    const block = Math.max(4, Math.round(Math.min(w, h) / 64));
+    for (let by = 0; by < h; by += block) {
+      const maxY = Math.min(h, by + block);
+      const sy = Math.min(h - 1, by + (block >> 1));
+      for (let bx = 0; bx < w; bx += block) {
+        const maxX = Math.min(w, bx + block);
+        const sx = Math.min(w - 1, bx + (block >> 1));
+        const srcIdx = (sy * w + sx) * 4;
+        const qR = Math.min(255, Math.round(d[srcIdx] / 36) * 36);
+        const qG = Math.min(255, Math.round(d[srcIdx + 1] / 36) * 36);
+        const qB = Math.min(255, Math.round(d[srcIdx + 2] / 36) * 36);
+        for (let py = by; py < maxY; py++) {
+          let rowOffset = (py * w + bx) * 4;
+          for (let px = bx; px < maxX; px++) {
+            d[rowOffset] = qR;
+            d[rowOffset + 1] = qG;
+            d[rowOffset + 2] = qB;
+            rowOffset += 4;
+          }
+        }
+      }
+    }
+  } else if (filter === "poster") {
+    // Posterization (n=3 top bits per channel: 0, 32, 64, 96, 128, 160, 192, 224)
+    for (let i = 0; i < d.length; i += 4) {
+      d[i] = d[i] & 0xe0;
+      d[i + 1] = d[i + 1] & 0xe0;
+      d[i + 2] = d[i + 2] & 0xe0;
     }
   } else if (filter === "face_blur_bg" && faceBoxes.length > 0) {
     // Build ellipse feathered mask (0=blur bg, 1=keep face sharp)
@@ -387,6 +427,8 @@ export default function CameraPage() {
 
   // Face tracker auto-activates when AI face filter selected OR manual overlay ON
   const needsFaceTracker = faceFilter !== "none" || showFaceOverlay;
+  const needsCanvasColorFilter = CANVAS_COLOR_FILTERS.includes(colorFilter);
+  const showLiveCanvas = faceFilter !== "none" || needsCanvasColorFilter;
 
   // Combined liveFilter = faceFilter (if active) or colorFilter (for applyLiveFilter compat)
   // liveFilter state kept in sync for capture logic
@@ -402,6 +444,14 @@ export default function CameraPage() {
   useEffect(() => { blurStrengthRef.current = blurStrength; }, [blurStrength]);
   useEffect(() => { retakeIndexRef.current = retakeIndex; }, [retakeIndex]);
 
+  // Clear live render canvas whenever neither face filter nor canvas color filter is active
+  useEffect(() => {
+    if (!showLiveCanvas) {
+      const rc = liveRenderCanvasRef.current;
+      if (rc) rc.getContext("2d")?.clearRect(0, 0, rc.width, rc.height);
+    }
+  }, [showLiveCanvas]);
+
   /* ── Face Tracker Init & RAF Loop ── */
   useEffect(() => {
     if (!needsFaceTracker) {
@@ -410,8 +460,6 @@ export default function CameraPage() {
       faceBoxesRef.current = [];
       const oc = overlayCanvasRef.current;
       if (oc) oc.getContext("2d")?.clearRect(0, 0, oc.width, oc.height);
-      const rc = liveRenderCanvasRef.current;
-      if (rc) rc.getContext("2d")?.clearRect(0, 0, rc.width, rc.height);
       return;
     }
 
@@ -440,7 +488,7 @@ export default function CameraPage() {
             faceBoxesRef.current = boxes;
             setFaceBoxes(boxes);
           }
-          // 2. Render live face filter to canvas (every frame)
+          // 2. Render live face + canvas color filter to canvas (every frame)
           drawLiveFilter(video);
           // 3. Draw scan overlay on top (every frame)
           drawScanOverlay(frame);
@@ -457,7 +505,29 @@ export default function CameraPage() {
     };
   }, [needsFaceTracker]); // eslint-disable-line
 
-  /* ── Live filter render: draws video + face filter to visible canvas ── */
+  /* ── Lightweight Standalone Canvas Color Filter Loop (Poster / Pixel 8-Bit without MediaPipe) ── */
+  useEffect(() => {
+    if (needsFaceTracker || !needsCanvasColorFilter) return;
+    let cancelled = false;
+    let colorRafId = 0;
+
+    const loop = () => {
+      if (cancelled) return;
+      const video = videoRef.current;
+      if (video && !video.paused && video.videoWidth > 0) {
+        drawLiveFilter(video);
+      }
+      colorRafId = requestAnimationFrame(loop);
+    };
+    colorRafId = requestAnimationFrame(loop);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(colorRafId);
+    };
+  }, [needsFaceTracker, needsCanvasColorFilter]); // eslint-disable-line
+
+  /* ── Live filter render: draws video + face/canvas filters to visible canvas ── */
   const drawLiveFilter = useCallback((video: HTMLVideoElement) => {
     const canvas = liveRenderCanvasRef.current;
     if (!canvas) return;
@@ -478,87 +548,88 @@ export default function CameraPage() {
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return;
 
-    // Apply color/screen filter as CSS filter on the canvas element so it stacks on top of face filter
+    // Apply CSS-capable color filter on the canvas element so it stacks on top of face filter at zero cost
     const cf = colorFilterRef.current;
     const cssColorFilter =
-      cf === "bw"      ? "grayscale(100%) contrast(110%)"
-      : cf === "vintage" ? "sepia(60%) contrast(115%) brightness(95%)"
-      : cf === "dreamy"  ? "brightness(110%) saturate(125%) contrast(95%)"
+      cf === "bw"       ? "grayscale(100%) contrast(110%)"
+      : cf === "vintage"  ? "sepia(60%) contrast(115%) brightness(95%)"
+      : cf === "dreamy"   ? "brightness(110%) saturate(125%) contrast(95%)"
+      : cf === "negative" ? "invert(100%)"
       : "none";
-    // Apply to canvas element directly — this overlays color filter on top of AI face render
     canvas.style.filter = cssColorFilter;
 
     // Draw full video frame 1:1 into canvas (CSS objectFit handles cover/contain positioning)
     ctx.drawImage(video, 0, 0, dw, dh);
 
     const currentFilter = liveFilterRef.current;
-    // If only color filter active (no face filter), nothing more to do — CSS handles it
-    if (!FACE_FILTERS.includes(currentFilter)) return;
+    const hasFaceFilter = FACE_FILTERS.includes(currentFilter);
 
-    // Map faceBoxes directly: video pixel coords → canvas coords
-    const scaleX = dw / vw;
-    const scaleY = dh / vh;
-    const scaledBoxes: FaceBox[] = faceBoxesRef.current.map((fb) => ({
-      x: fb.x * scaleX,
-      y: fb.y * scaleY,
-      w: fb.w * scaleX,
-      h: fb.h * scaleY,
-    }));
+    if (hasFaceFilter) {
+      // Map faceBoxes directly: video pixel coords → canvas coords
+      const scaleX = dw / vw;
+      const scaleY = dh / vh;
+      const scaledBoxes: FaceBox[] = faceBoxesRef.current.map((fb) => ({
+        x: fb.x * scaleX,
+        y: fb.y * scaleY,
+        w: fb.w * scaleX,
+        h: fb.h * scaleY,
+      }));
 
-    // Blur filters: GPU ctx.filter
-    const blurPx = Math.round(blurStrengthRef.current * 1.5);
+      const blurPx = Math.round(blurStrengthRef.current * 1.5);
 
-    if (currentFilter === "face_blur_bg") {
-      ctx.filter = `blur(${blurPx}px)`;
-      ctx.drawImage(video, 0, 0, dw, dh);
-      ctx.filter = "none";
-      if (scaledBoxes.length > 0) {
-        ctx.save();
-        ctx.beginPath();
-        for (const fb of scaledBoxes) {
-          ctx.ellipse(
-            fb.x + fb.w / 2,
-            fb.y + fb.h / 2,
-            (fb.w / 2) * 1.55,
-            (fb.h / 2) * 1.70,
-            0,
-            0,
-            Math.PI * 2
-          );
-        }
-        ctx.clip();
-        ctx.drawImage(video, 0, 0, dw, dh);
-        ctx.restore();
-      }
-      return;
-    }
-
-    if (currentFilter === "face_soft_blur") {
-      if (scaledBoxes.length > 0) {
-        ctx.save();
-        ctx.beginPath();
-        for (const fb of scaledBoxes) {
-          ctx.ellipse(
-            fb.x + fb.w / 2,
-            fb.y + fb.h / 2,
-            (fb.w / 2) * 1.1,
-            (fb.h / 2) * 1.1,
-            0,
-            0,
-            Math.PI * 2
-          );
-        }
-        ctx.clip();
+      if (currentFilter === "face_blur_bg") {
         ctx.filter = `blur(${blurPx}px)`;
         ctx.drawImage(video, 0, 0, dw, dh);
         ctx.filter = "none";
-        ctx.restore();
+        if (scaledBoxes.length > 0) {
+          ctx.save();
+          ctx.beginPath();
+          for (const fb of scaledBoxes) {
+            ctx.ellipse(
+              fb.x + fb.w / 2,
+              fb.y + fb.h / 2,
+              (fb.w / 2) * 1.55,
+              (fb.h / 2) * 1.70,
+              0,
+              0,
+              Math.PI * 2
+            );
+          }
+          ctx.clip();
+          ctx.drawImage(video, 0, 0, dw, dh);
+          ctx.restore();
+        }
+      } else if (currentFilter === "face_soft_blur") {
+        if (scaledBoxes.length > 0) {
+          ctx.save();
+          ctx.beginPath();
+          for (const fb of scaledBoxes) {
+            ctx.ellipse(
+              fb.x + fb.w / 2,
+              fb.y + fb.h / 2,
+              (fb.w / 2) * 1.1,
+              (fb.h / 2) * 1.1,
+              0,
+              0,
+              Math.PI * 2
+            );
+          }
+          ctx.clip();
+          ctx.filter = `blur(${blurPx}px)`;
+          ctx.drawImage(video, 0, 0, dw, dh);
+          ctx.filter = "none";
+          ctx.restore();
+        }
+      } else {
+        // Apply other pixel face filters (beauty, funny, spotlight)
+        applyLiveFilter(ctx, dw, dh, currentFilter, scaledBoxes, blurStrengthRef.current);
       }
-      return;
     }
 
-    // Apply other pixel filters (face filters)
-    applyLiveFilter(ctx, dw, dh, currentFilter, scaledBoxes, blurStrengthRef.current);
+    // Apply pixel-based color filters (Pixel 8-Bit, Poster) on top so they render live both standalone and stacked with Face filters
+    if (CANVAS_COLOR_FILTERS.includes(cf)) {
+      applyLiveFilter(ctx, dw, dh, cf, []);
+    }
   }, []);
 
   /* ── Draw animated scan overlay on canvas ── */
@@ -1035,7 +1106,9 @@ export default function CameraPage() {
     ctx.restore();
 
     if (isFaceFilter) {
-      if (colorFilter !== "normal") {
+      // Canvas-based color filters were already drawn onto liveCanvas; CSS-only filters must be applied here
+      const alreadyBakedOnLiveCanvas = source === liveCanvas && CANVAS_COLOR_FILTERS.includes(colorFilter);
+      if (colorFilter !== "normal" && !alreadyBakedOnLiveCanvas) {
         applyLiveFilter(ctx, canvas.width, canvas.height, colorFilter as LiveFilter, []);
       }
     } else {
@@ -1280,17 +1353,19 @@ export default function CameraPage() {
     navigate("/photostrip");
   };
 
-  // Camera source label
+  // Camera source label — prefer live track label (always populated after getUserMedia)
+  // then fall back to device list label (which requires permission to show names).
+  const liveTrackLabel = localStreamRef.current?.getVideoTracks()[0]?.label?.replace(/\(.*?\)/g, "").trim();
+  const activeDevice = devices.find((d) => d.deviceId === selectedDeviceId);
+  const cleanActiveDeviceLabel = (liveTrackLabel || activeDevice?.label?.replace(/\(.*?\)/g, "").trim()) ?? "";
   const cameraSourceLabel = phoneConnected
     ? "📱 HP Wireless"
-    : devices.find((d) => d.deviceId === selectedDeviceId)?.label?.toLowerCase().includes("external")
-    ? "🎥 External"
-    : selectedDeviceId
-    ? "💻 Kamera Aktif"
+    : cleanActiveDeviceLabel
+    ? `${/external|usb|sony|canon|capture|obs/i.test(cleanActiveDeviceLabel) ? "🎥" : "📷"} ${cleanActiveDeviceLabel}`
     : "💻 Laptop Cam";
 
   // CSS filter for video element — uses colorFilter (independent of face filter)
-  // When face filter active, this CSS is applied to the render canvas via canvas.style.filter in drawLiveFilter
+  // When live canvas active (face filter or pixel canvas filter), CSS is applied to canvas in drawLiveFilter
   const videoCssFilter =
     colorFilter === "bw"
       ? "grayscale(100%) contrast(110%)"
@@ -1298,6 +1373,8 @@ export default function CameraPage() {
       ? "sepia(60%) contrast(115%) brightness(95%)"
       : colorFilter === "dreamy"
       ? "brightness(110%) saturate(125%) contrast(95%)"
+      : colorFilter === "negative"
+      ? "invert(100%)"
       : "none";
 
   const isSideways = rotation % 180 !== 0;
@@ -1322,7 +1399,7 @@ export default function CameraPage() {
       className="relative w-full bg-[#121215] overflow-hidden"
       style={{ height: "calc(100dvh - 56px)" }}
     >
-      {/* ── Video Viewfinder (hidden visually when face filter active, still needed for MediaPipe) ── */}
+      {/* ── Video Viewfinder (hidden visually when live render canvas active, still needed for MediaPipe) ── */}
       <video
         ref={videoRef}
         playsInline
@@ -1332,13 +1409,13 @@ export default function CameraPage() {
         style={{
           ...viewportStyle,
           filter: videoCssFilter,
-          // When face filter active: hide video visually, show render canvas instead
-          opacity: faceFilter !== "none" ? 0 : 1,
+          // When face filter or canvas color filter active: hide video visually, show render canvas instead
+          opacity: showLiveCanvas ? 0 : 1,
           pointerEvents: "none",
         }}
       />
 
-      {/* ── Live Face Filter Render Canvas (replaces video when face filter active) ── */}
+      {/* ── Live Filter Render Canvas (replaces video when face or pixel canvas filter active) ── */}
       {/* Canvas does NOT support objectFit — we use same style as video so it overlaps exactly */}
       <canvas
         ref={liveRenderCanvasRef}
@@ -1347,8 +1424,8 @@ export default function CameraPage() {
           ...viewportStyle,
           // Override transform: canvas content is already cover-cropped internally, no CSS scaleX needed here
           // (mirror is done by drawLiveFilter flipping srcX)
-          // canvas.style.filter is set dynamically in drawLiveFilter to apply colorFilter on top
-          opacity: faceFilter !== "none" ? 1 : 0,
+          // canvas.style.filter is set dynamically in drawLiveFilter to apply CSS colorFilter on top
+          opacity: showLiveCanvas ? 1 : 0,
           transition: "opacity 0.2s",
           zIndex: 8,
         }}
@@ -1501,10 +1578,10 @@ export default function CameraPage() {
 
           {/* ── Camera Switcher Dropdown ── */}
           {!phoneConnected && devices.length > 0 && (
-            <div className="relative">
+            <div className="relative min-w-0 max-w-full">
               <button
                 onClick={() => setShowCameraDropdown((p) => !p)}
-                className={`btn-tactile-sm flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-bold ${
+                className={`btn-tactile-sm max-w-full min-w-0 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-full text-[11px] sm:text-xs font-bold ${
                   showCameraDropdown
                     ? "bg-[#F59E0B] text-[#18181B]"
                     : "bg-[#FFFDF7] text-[#18181B] hover:bg-[#F7E9C6]"
@@ -1598,15 +1675,15 @@ export default function CameraPage() {
         </div>
 
         {/* Top-Right: Quick Actions */}
-        <div className="flex gap-1.5 flex-shrink-0 items-center justify-end pointer-events-auto">
+        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full items-center justify-end pointer-events-auto">
           <button
             onClick={() => setShowFrameDrawer(true)}
-            className="btn-tactile-sm px-2.5 sm:px-3.5 py-1.5 rounded-full text-[11px] sm:text-xs font-extrabold flex items-center gap-1.5 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B]"
+            className="btn-tactile-sm max-w-full min-w-0 px-2.5 sm:px-3.5 py-1.5 rounded-full text-[11px] sm:text-xs font-extrabold flex items-center gap-1.5 bg-[#F59E0B] hover:bg-[#EA8C00] text-[#18181B]"
             title="Pilih Tema Bingkai"
           >
-            <Frame size={14} />
-            <span className="hidden sm:inline">Bingkai:</span>
-            <span className="max-w-[68px] sm:max-w-[140px] truncate">{selectedFrameTheme.name}</span>
+            <Frame size={14} className="flex-shrink-0" />
+            <span className="hidden sm:inline flex-shrink-0">Bingkai:</span>
+            <span className="max-w-[68px] sm:max-w-[130px] truncate">{selectedFrameTheme.name}</span>
           </button>
 
           <button
@@ -1727,7 +1804,7 @@ export default function CameraPage() {
               animate={{ x: 0, opacity: 1 }}
               exit={{ x: 288, opacity: 0 }}
               transition={{ type: "spring", stiffness: 360, damping: 34 }}
-              className="absolute top-0 right-0 h-full w-72 max-w-[85vw] z-30 paper-grid flex flex-col gap-4 p-4 sm:p-5 border-l-2 border-[#18181B] overflow-y-auto text-[#18181B]"
+              className="absolute top-0 right-0 h-full w-72 max-w-[85vw] z-30 paper-grid flex flex-col gap-4 p-4 sm:p-5 border-l-2 border-[#18181B] overflow-y-auto overflow-x-hidden text-[#18181B]"
             >
               <div className="flex items-center justify-between pt-1 pb-2.5 border-b-2 border-[#18181B] flex-shrink-0">
                 <span className="text-xs font-mono-tech font-bold uppercase tracking-wider text-[#18181B] flex items-center gap-2">
@@ -1779,19 +1856,19 @@ export default function CameraPage() {
               </div>
 
               {/* ── Camera Connect Section ── */}
-              <div>
+              <div className="min-w-0">
                 <p className="flex items-center gap-1.5 text-[11px] text-[#52525B] font-mono-tech font-bold uppercase tracking-wider mb-2">
                   <Video size={13} className="text-[#1A75D2]" /> Koneksi Kamera
                 </p>
-                <div className="mb-2 px-3 py-1.5 bg-[#FFFDF7] border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] rounded-xl flex items-center gap-2">
-                  <span className="text-xs text-[#52525B] font-medium">Aktif:</span>
-                  <span className="text-xs font-extrabold text-[#18181B]">{cameraSourceLabel}</span>
+                <div className="mb-2 px-3 py-1.5 bg-[#FFFDF7] border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] rounded-xl flex items-center gap-2 min-w-0 w-full">
+                  <span className="text-xs text-[#52525B] font-medium flex-shrink-0">Aktif:</span>
+                  <span className="text-xs font-extrabold text-[#18181B] truncate flex-1 min-w-0" title={cameraSourceLabel}>{cameraSourceLabel}</span>
                 </div>
-                <div className="flex gap-1.5 mb-2">
+                <div className="flex items-center gap-1.5 mb-2 min-w-0 w-full">
                   <select
                     value={phoneConnected ? "phone" : selectedDeviceId}
                     onChange={(e) => { if (e.target.value === "phone") setShowPhoneModal(true); else handleSelectCamera(e.target.value); }}
-                    className="flex-1 bg-[#FFFDF7] text-[#18181B] text-xs font-bold rounded-xl p-2.5 border-2 border-[#18181B] focus:outline-none focus:border-[#1A75D2]"
+                    className="flex-1 min-w-0 w-0 truncate bg-[#FFFDF7] text-[#18181B] text-xs font-bold rounded-xl p-2.5 border-2 border-[#18181B] focus:outline-none focus:border-[#1A75D2]"
                   >
                     {phoneConnected && <option value="phone">Kamera HP (Wireless)</option>}
                     {devices.map((device, idx) => (
@@ -1869,11 +1946,14 @@ export default function CameraPage() {
                 <p className="text-[10px] text-[#52525B] font-bold uppercase tracking-wider mb-1.5 font-mono-tech">Warna &amp; Efek Layar</p>
                 <div className="grid grid-cols-2 gap-1.5 mb-3">
                   {([
-                    { id: "normal",   label: "Normal",   emoji: "○" },
-                    { id: "bw",       label: "B&W",      emoji: "◑" },
-                    { id: "vintage",  label: "Vintage",  emoji: "🎞" },
-                    { id: "dreamy",   label: "Dreamy",   emoji: "◎" },
-                    { id: "vignette", label: "Vignette", emoji: "◉" },
+                    { id: "normal",    label: "Normal",      emoji: "○" },
+                    { id: "bw",        label: "B&W",         emoji: "◑" },
+                    { id: "vintage",   label: "Vintage",     emoji: "🎞" },
+                    { id: "dreamy",    label: "Dreamy",      emoji: "◎" },
+                    { id: "vignette",  label: "Vignette",    emoji: "◉" },
+                    { id: "negative",  label: "Negatif",     emoji: "◐" },
+                    { id: "pixel8bit", label: "Pixel 8-Bit", emoji: "▦" },
+                    { id: "poster",    label: "Poster",      emoji: "◈" },
                   ] as { id: ColorFilter; label: string; emoji: string }[]).map((f) => (
                     <button key={f.id} onClick={() => setColorFilter(f.id)}
                       className={`btn-tactile-sm flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold ${

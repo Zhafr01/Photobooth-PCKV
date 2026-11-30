@@ -39,12 +39,51 @@ export const checkBackendHealth = async (): Promise<boolean> => {
   }
 };
 
+// Filters that always run client-side (either no backend route, or faster/offline-capable)
+// All frequency-domain filters use the client Cooley-Tukey FFT engine for instant preview.
+// Face filters are purely client-side (MediaPipe / pixel ops).
+const CLIENT_ONLY_FILTERS = new Set([
+  // Frequency-domain filters (Gonzalez & Woods Bab 4) — client FFT is instant, no cold-start wait
+  "dreamy_soft",
+  "ghost_glitch",
+  "butterworth_soft",
+  "detail_pop",
+  "sketch_edge",
+  "fix_backlight",
+  "anti_moire",
+  // Face / spatial filters
+  "face_spotlight",
+  "face_smooth",
+  "face_brighten",
+  "face_vignette",
+  "face_cartoon",
+  // Live camera filter equivalents (not in backend FILTER_MAP)
+  "film_negative",
+  "shadow_lift",
+  "gamma_transform",
+  "contrast_stretch",
+  "histogram_equalization",
+  "retro_8bit",
+  "spotlight",
+  "vignette",
+  "double_exposure",
+  "low_light_denoise",
+  "masking_stencil",
+  "spatial_median",
+  "segment_background",
+]);
+
 export const applyFilter = async (
   image: string,
   filterType: string,
   params: Record<string, number | string>,
   returnAnalysis = false
 ): Promise<FilterApiResponse> => {
+  // Face filters are purely client-side; avoid unnecessary backend 400 roundtrip
+  if (CLIENT_ONLY_FILTERS.has(filterType)) {
+    return applyClientFilter(image, filterType, params, returnAnalysis);
+  }
+
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_SINGLE);
@@ -77,22 +116,25 @@ export const applyFilterChain = async (
   filters: FilterItem[],
   returnAnalysis = false
 ): Promise<FilterApiResponse> => {
-  try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_CHAIN);
+  const hasClientOnly = filters.some((f) => CLIENT_ONLY_FILTERS.has(f.type));
+  if (!hasClientOnly) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_CHAIN);
 
-    const response = await fetch(`${API_URL}/api/filter/chain`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image, filters, return_analysis: returnAnalysis }),
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-    if (response.ok) {
-      return await response.json();
+      const response = await fetch(`${API_URL}/api/filter/chain`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image, filters, return_analysis: returnAnalysis }),
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      if (response.ok) {
+        return await response.json();
+      }
+    } catch {
+      // Backend offline fallback
     }
-  } catch {
-    // Backend offline fallback
   }
 
   // Client-side sequential chain

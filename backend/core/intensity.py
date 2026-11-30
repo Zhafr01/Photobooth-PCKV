@@ -27,11 +27,12 @@ def film_negative(img: np.ndarray, params: dict) -> np.ndarray:
 # 2. Shadow lift (log transform)
 # ---------------------------------------------------------------------------
 def shadow_lift(img: np.ndarray, params: dict) -> np.ndarray:
-    """s = c * log(1 + r) on Y channel.  c = 255 / log(256)"""
+    """s = log(1 + a * r_norm) / log(1 + a) on normalized Y channel so blacks stay anchored without blowing out midtones."""
     Y, Cb, Cr = rgb_to_ycbcr(img)
-    c = 255.0 / np.log(256.0)
-    Y_new = c * np.log1p(Y)
-    Y_new = np.clip(Y_new, 16, 235)
+    Y_norm = np.clip((Y - 16.0) / 219.0, 0.0, 1.0)
+    alpha = 12.0
+    s_norm = np.log1p(alpha * Y_norm) / np.log1p(alpha)
+    Y_new = np.clip(s_norm * 219.0 + 16.0, 16.0, 235.0)
     return ycbcr_to_rgb(Y_new, Cb, Cr)
 
 
@@ -117,8 +118,9 @@ def histogram_equalization(img: np.ndarray, params: dict) -> np.ndarray:
     cdf = hist.cumsum().astype(np.float64)
     cdf_min = cdf[cdf > 0].min()
     total = Y_int.size
+    denom = max(1.0, float(total - cdf_min))
     # CDF normalised mapping
-    lut = np.round(255.0 * (cdf - cdf_min) / (total - cdf_min)).astype(np.float64)
+    lut = np.round(255.0 * (cdf - cdf_min) / denom).astype(np.float64)
     lut = np.clip(lut, 0, 255)
 
     Y_eq = lut[Y_int]

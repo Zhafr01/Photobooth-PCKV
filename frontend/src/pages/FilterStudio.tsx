@@ -5,9 +5,13 @@ import { ArrowRight, RotateCcw, Loader, ChevronRight, ChevronLeft, Trash2, GripV
 import { usePhotobooth } from "../store/photoboothStore";
 import FilterCard from "../components/FilterCard";
 import ParameterSlider from "../components/ParameterSlider";
-import { applyFilter, checkBackendHealth } from "../services/api";
+import { applyFilter, applyFilterChain, checkBackendHealth } from "../services/api";
 import { resizeImageToBase64 } from "../utils/imageUtils";
 import type { FilterDefinition, FilterChain } from "../types";
+
+function toDataUrl(b64: string): string {
+  return b64.startsWith("data:") ? b64 : `data:image/png;base64,${b64}`;
+}
 
 const FILTERS: FilterDefinition[] = [
   // Tone
@@ -70,6 +74,7 @@ export default function FilterStudio() {
   const [backendStatus, setBackendStatus] = useState<"checking" | "online" | "offline">("checking");
 
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestIdRef = useRef<number>(0);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Health-check backend on mount
@@ -88,25 +93,63 @@ export default function FilterStudio() {
 
   const selectedFilter = FILTERS.find((f) => f.id === selectedFilterId);
 
-  // Debounced filter apply
+  // Debounced live preview (combines filterChain + currently selected live filter)
   useEffect(() => {
-    if (!selectedFilterId || !originalImage) return;
+    if (!originalImage) return;
     if (debounceRef.current) clearTimeout(debounceRef.current);
+
+    if (filterChain.length === 0 && !selectedFilterId) {
+      requestIdRef.current++;
+      setFilteredImage(originalImage);
+      setLoading(false);
+      return;
+    }
+
+    const reqId = ++requestIdRef.current;
     debounceRef.current = setTimeout(async () => {
       setLoading(true);
       try {
-        const small = await resizeImageToBase64(`data:image/png;base64,${originalImage}`, 256);
-        const result = await applyFilter(small, selectedFilterId, params, true);
-        setFilteredImage(result.result_image);
-        if (result.histogram_data) setHistData(result.histogram_data);
-        if (result.spectrum_image) setSpectrumImage(result.spectrum_image);
+        let previewB64 = await resizeImageToBase64(toDataUrl(originalImage), 256);
+        let latestHist: { original: number[]; filtered: number[] } | null = null;
+        let latestSpectrum: string | null = null;
+
+        if (filterChain.length > 0) {
+          const chainRes = await applyFilterChain(
+            previewB64,
+            filterChain.map((c) => ({ type: c.filterType, params: c.params })),
+            !selectedFilterId
+          );
+          if (reqId !== requestIdRef.current) return;
+          previewB64 = chainRes.result_image;
+          if (chainRes.histogram_data) latestHist = chainRes.histogram_data;
+          if (chainRes.spectrum_image) latestSpectrum = chainRes.spectrum_image;
+        }
+
+        if (selectedFilterId) {
+          const singleRes = await applyFilter(previewB64, selectedFilterId, params, true);
+          if (reqId !== requestIdRef.current) return;
+          previewB64 = singleRes.result_image;
+          if (singleRes.histogram_data) latestHist = singleRes.histogram_data;
+          if (singleRes.spectrum_image) latestSpectrum = singleRes.spectrum_image;
+        }
+
+        if (reqId !== requestIdRef.current) return;
+        setFilteredImage(previewB64);
+        if (latestHist) setHistData(latestHist);
+        if (latestSpectrum) setSpectrumImage(latestSpectrum);
       } catch (e) {
         console.error(e);
       } finally {
-        setLoading(false);
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+        }
       }
     }, 150);
-  }, [selectedFilterId, params, originalImage]);
+
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, [selectedFilterId, params, filterChain, originalImage]);
 
   const handleSelectFilter = (f: FilterDefinition) => {
     setSelectedFilterId(f.id);
@@ -121,37 +164,62 @@ export default function FilterStudio() {
       params: { ...params },
     };
     setFilterChain((prev) => [...prev, chain]);
+    // Clear live filter so chain + live preview doesn't apply the same filter twice
+    setSelectedFilterId(null);
   };
 
   const handleRemoveChain = (id: string) => setFilterChain((prev) => prev.filter((c) => c.id !== id));
 
+  const handleReset = () => {
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    requestIdRef.current++;
+    setSelectedFilterId(null);
+    setFilterChain([]);
+    setFilteredImage(originalImage);
+    setHistData(null);
+    setSpectrumImage(null);
+    setLoading(false);
+    if (state.capturedPhotos.length > 0) {
+      dispatch({ type: "SET_FILTERED_PHOTOS", payload: state.capturedPhotos });
+    }
+    dispatch({ type: "SET_ACTIVE_FILTERS", payload: [] });
+  };
+
   const handleApplyAndNavigate = async () => {
     if (state.capturedPhotos.length === 0) { navigate("/photostrip"); return; }
-    // If no filter chain, go straight without processing
-    if (filterChain.length === 0) {
+
+    const effectiveChain: FilterChain[] = [
+      ...filterChain,
+      ...(selectedFilterId
+        ? [{ id: `${selectedFilterId}-${Date.now()}`, filterType: selectedFilterId, params: { ...params } }]
+        : []),
+    ];
+
+    if (effectiveChain.length === 0) {
+      dispatch({ type: "SET_FILTERED_PHOTOS", payload: state.capturedPhotos });
       dispatch({ type: "SET_ACTIVE_FILTERS", payload: [] });
       navigate("/photostrip");
       return;
     }
+
     setLoading(true);
     try {
       const results: string[] = [];
       for (const photo of state.capturedPhotos) {
-        let img = photo;
-        for (const f of filterChain) {
-          const small = await resizeImageToBase64(`data:image/png;base64,${img}`, 512);
-          const res = await applyFilter(small, f.filterType, f.params, false);
-          img = res.result_image;
-        }
-        results.push(img);
+        const prepared = await resizeImageToBase64(toDataUrl(photo), 800);
+        const res = await applyFilterChain(
+          prepared,
+          effectiveChain.map((f) => ({ type: f.filterType, params: f.params })),
+          false
+        );
+        results.push(res.result_image);
       }
       dispatch({ type: "SET_FILTERED_PHOTOS", payload: results });
-      dispatch({ type: "SET_ACTIVE_FILTERS", payload: filterChain });
+      dispatch({ type: "SET_ACTIVE_FILTERS", payload: effectiveChain });
       navigate("/photostrip");
     } catch (e) {
       console.error(e);
-      // Navigate anyway with original photos
-      dispatch({ type: "SET_ACTIVE_FILTERS", payload: filterChain });
+      dispatch({ type: "SET_ACTIVE_FILTERS", payload: effectiveChain });
       navigate("/photostrip");
     } finally {
       setLoading(false);
@@ -284,25 +352,24 @@ export default function FilterStudio() {
           onPointerUp={() => setDragging(false)}
           onPointerCancel={() => setDragging(false)}
         >
-          {/* Original */}
+          {/* Original — sets the container height */}
           {originalImage && (
             <img
-              src={`data:image/png;base64,${originalImage}`}
+              src={toDataUrl(originalImage)}
               alt="Original"
               className="w-full max-h-[45dvh] lg:max-h-[65vh] object-contain block mx-auto"
             />
           )}
-          {/* Filtered overlay */}
-          {filteredImage && (
+          {/* Filtered overlay — absolute, same size as original, clipped by divider */}
+          {filteredImage && originalImage && (
             <div
-              className="absolute top-0 left-0 h-full overflow-hidden pointer-events-none"
-              style={{ width: `${dividerX * 100}%` }}
+              className="absolute inset-0 overflow-hidden pointer-events-none"
+              style={{ right: `${(1 - dividerX) * 100}%` }}
             >
               <img
-                src={`data:image/png;base64,${filteredImage}`}
+                src={toDataUrl(filteredImage)}
                 alt="Filtered"
-                className="w-full h-full object-contain"
-                style={{ width: `${100 / dividerX}%`, maxWidth: "none" }}
+                className="absolute inset-0 w-full h-full object-contain"
               />
             </div>
           )}
@@ -328,7 +395,7 @@ export default function FilterStudio() {
 
         <div className="flex flex-wrap justify-center gap-2 mt-4">
           <button
-            onClick={() => { setSelectedFilterId(null); setFilteredImage(originalImage); setFilterChain([]); }}
+            onClick={handleReset}
             className="btn-tactile-sm flex items-center gap-1.5 px-4 py-2 bg-[#FFFDF7] hover:bg-[#F7E9C6] text-[#18181B] rounded-full text-xs sm:text-sm font-bold"
           >
             <RotateCcw size={14} /> Reset
@@ -410,20 +477,23 @@ export default function FilterStudio() {
           </button>
           {showAnalysis && (
             <div className="flex flex-col gap-3">
-              {histData && (
-                <div>
-                  <p className="text-xs text-[#52525B] font-semibold mb-1">Histogram (Filtered)</p>
-                  <div className="flex items-end gap-px h-16 bg-[#FBF5E6] border-2 border-[#18181B] rounded-lg px-1 py-1">
-                    {histData.filtered.filter((_, i) => i % 4 === 0).map((v, i) => (
-                      <div
-                        key={i}
-                        className="flex-1 bg-[#1A75D2] rounded-xs"
-                        style={{ height: `${(v / Math.max(...histData.filtered)) * 100}%` }}
-                      />
-                    ))}
+              {histData && (() => {
+                const maxVal = Math.max(1, ...histData.filtered);
+                return (
+                  <div>
+                    <p className="text-xs text-[#52525B] font-semibold mb-1">Histogram (Filtered)</p>
+                    <div className="flex items-end gap-px h-16 bg-[#FBF5E6] border-2 border-[#18181B] rounded-lg px-1 py-1">
+                      {histData.filtered.filter((_, i) => i % 4 === 0).map((v, i) => (
+                        <div
+                          key={i}
+                          className="flex-1 bg-[#1A75D2] rounded-xs"
+                          style={{ height: `${(v / maxVal) * 100}%` }}
+                        />
+                      ))}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
               {spectrumImage && (
                 <div>
                   <p className="text-xs text-[#52525B] font-semibold mb-1">Spectrum Fourier 2D</p>

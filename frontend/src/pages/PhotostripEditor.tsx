@@ -35,6 +35,47 @@ const TEXT_COLORS = [
   { id: "pink", name: "Baby Pink", value: "#F472B6" },
 ];
 
+/** Render centered photostrip text with optional contrast halo/glow or crisp flat ink. */
+function drawPhotostripText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  font: string,
+  color: string,
+  isLight: boolean,
+  scale: number,
+  blurBase: number,
+  lineWidthBase: number,
+  withGlow: boolean,
+  alpha = 1
+) {
+  ctx.save();
+  ctx.font = font;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.globalAlpha = alpha;
+
+  if (withGlow) {
+    ctx.shadowColor = isLight ? "rgba(0,0,0,0.85)" : "rgba(255,255,255,0.9)";
+    ctx.shadowBlur = Math.round(blurBase * scale);
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = Math.round(1.5 * scale);
+    ctx.lineWidth = Math.round(lineWidthBase * scale);
+    ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
+    ctx.strokeText(text, x, y);
+  } else {
+    ctx.shadowColor = "transparent";
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+  }
+
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
 export default function PhotostripEditor() {
   const { state, dispatch } = usePhotobooth();
   const navigate = useNavigate();
@@ -94,6 +135,7 @@ export default function PhotostripEditor() {
   );
 
   const [textColorChoice, setTextColorChoice] = useState<string>("auto");
+  const [textGlow, setTextGlow] = useState<boolean>(true);
 
   // Photo Crop/Pan/Zoom Adjustments
   const [zoom, setZoom] = useState(state.photoZoom || 1.0);
@@ -415,32 +457,24 @@ export default function PhotostripEditor() {
       resolvedTextColor = isDark ? "#FFFFFF" : "#1A1A1A";
     }
 
-    // ── 2. Draw Header (Custom Font with contrast halo & layout scale) ──
+    // ── 2. Draw Header (Custom Font with toggleable contrast glow & layout scale) ──
     if (showHeader && headerText) {
       const effectiveHeaderSize = Math.round(headerSize * scale);
-      ctx.save();
-      ctx.font = `bold ${effectiveHeaderSize}px ${headerFont}`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-
       const isLight = resolvedTextColor.toLowerCase() === "#ffffff" || resolvedTextColor.toLowerCase() === "#fff";
       const hy = Math.round(topH / 2);
-
-      // Contrast halo / shadow so text is 100% visible on any background (chrome, dark, pastel)
-      ctx.shadowColor = isLight ? "rgba(0,0,0,0.85)" : "rgba(255,255,255,0.9)";
-      ctx.shadowBlur = Math.round(6 * scale);
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = Math.round(1.5 * scale);
-
-      // Subtle stroke outline for guaranteed edge definition
-      ctx.lineWidth = Math.round(2.5 * scale);
-      ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
-      ctx.strokeText(headerText, canvas.width / 2, hy);
-
-      // Main text fill
-      ctx.fillStyle = resolvedTextColor;
-      ctx.fillText(headerText, canvas.width / 2, hy);
-      ctx.restore();
+      drawPhotostripText(
+        ctx,
+        headerText,
+        canvas.width / 2,
+        hy,
+        `bold ${effectiveHeaderSize}px ${headerFont}`,
+        resolvedTextColor,
+        isLight,
+        scale,
+        6,
+        2.5,
+        textGlow
+      );
     }
 
     // ── 3. Calculate Photo Dimensions (Dynamic Grid Math) ──
@@ -604,7 +638,7 @@ export default function PhotostripEditor() {
       ctx.restore();
     }
 
-    // ── 6. Draw Footer: Caption & Date (Separate Mixed Fonts with contrast halo!) ──
+    // ── 6. Draw Footer: Caption & Date (Separate Mixed Fonts with toggleable glow!) ──
     if (caption || showDate) {
       const footerStartY = canvas.height - bottomH;
       const fy = footerStartY + Math.round(bottomH / 2) - Math.round(4 * scale);
@@ -612,53 +646,79 @@ export default function PhotostripEditor() {
       const effectiveDateSize = Math.round(dateSize * scale);
       const isLight = resolvedTextColor.toLowerCase() === "#ffffff" || resolvedTextColor.toLowerCase() === "#fff";
 
-      ctx.save();
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.shadowColor = isLight ? "rgba(0,0,0,0.85)" : "rgba(255,255,255,0.9)";
-      ctx.shadowBlur = Math.round(5 * scale);
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = Math.round(1.5 * scale);
-
       if (caption && showDate) {
-        // Caption
-        ctx.font = `bold ${effectiveCaptionSize}px ${captionFont}`;
-        ctx.lineWidth = Math.round(2 * scale);
-        ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
-        ctx.strokeText(caption, canvas.width / 2, fy - Math.round(16 * scale));
-        ctx.fillStyle = resolvedTextColor;
-        ctx.fillText(caption, canvas.width / 2, fy - Math.round(16 * scale));
-
-        // Date
-        ctx.font = `${effectiveDateSize}px ${dateFont}`;
-        ctx.lineWidth = Math.round(1.5 * scale);
-        ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
-        ctx.strokeText(dateCustomText, canvas.width / 2, fy + Math.round(16 * scale));
-        ctx.fillStyle = resolvedTextColor;
-        ctx.fillText(dateCustomText, canvas.width / 2, fy + Math.round(16 * scale));
+        drawPhotostripText(
+          ctx,
+          caption,
+          canvas.width / 2,
+          fy - Math.round(16 * scale),
+          `bold ${effectiveCaptionSize}px ${captionFont}`,
+          resolvedTextColor,
+          isLight,
+          scale,
+          5,
+          2,
+          textGlow
+        );
+        drawPhotostripText(
+          ctx,
+          dateCustomText,
+          canvas.width / 2,
+          fy + Math.round(16 * scale),
+          `${effectiveDateSize}px ${dateFont}`,
+          resolvedTextColor,
+          isLight,
+          scale,
+          5,
+          1.5,
+          textGlow
+        );
       } else if (caption) {
-        ctx.font = `bold ${effectiveCaptionSize}px ${captionFont}`;
-        ctx.lineWidth = Math.round(2 * scale);
-        ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
-        ctx.strokeText(caption, canvas.width / 2, fy);
-        ctx.fillStyle = resolvedTextColor;
-        ctx.fillText(caption, canvas.width / 2, fy);
+        drawPhotostripText(
+          ctx,
+          caption,
+          canvas.width / 2,
+          fy,
+          `bold ${effectiveCaptionSize}px ${captionFont}`,
+          resolvedTextColor,
+          isLight,
+          scale,
+          5,
+          2,
+          textGlow
+        );
       } else if (showDate) {
-        ctx.font = `${effectiveDateSize}px ${dateFont}`;
-        ctx.lineWidth = Math.round(1.5 * scale);
-        ctx.strokeStyle = isLight ? "rgba(0,0,0,0.5)" : "rgba(255,255,255,0.7)";
-        ctx.strokeText(dateCustomText, canvas.width / 2, fy);
-        ctx.fillStyle = resolvedTextColor;
-        ctx.fillText(dateCustomText, canvas.width / 2, fy);
+        drawPhotostripText(
+          ctx,
+          dateCustomText,
+          canvas.width / 2,
+          fy,
+          `${effectiveDateSize}px ${dateFont}`,
+          resolvedTextColor,
+          isLight,
+          scale,
+          5,
+          1.5,
+          textGlow
+        );
       }
 
-      // Authentic Korean photobooth micro-stamp at the very bottom
+      // Micro-stamp at the very bottom
       const microStampSize = Math.round(10 * scale);
-      ctx.font = `${microStampSize}px monospace`;
-      ctx.fillStyle = resolvedTextColor;
-      ctx.globalAlpha = 0.55;
-      ctx.fillText("✦ LIFE 4 CUTS • INSTANT PHOTO ✦", canvas.width / 2, canvas.height - Math.round(16 * scale));
-      ctx.restore();
+      drawPhotostripText(
+        ctx,
+        "✦ LIFE 4 CUTS • INSTANT PHOTO ✦",
+        canvas.width / 2,
+        canvas.height - Math.round(16 * scale),
+        `${microStampSize}px monospace`,
+        resolvedTextColor,
+        isLight,
+        scale,
+        4,
+        1,
+        textGlow,
+        0.55
+      );
     }
 
     dispatch({
@@ -669,7 +729,7 @@ export default function PhotostripEditor() {
   }, [
     photos, layout, selectedTheme, stickers, caption, captionFont, captionSize,
     showHeader, headerText, headerFont, headerSize, showDate, dateFont, dateSize,
-    dateCustomText, textColorChoice, zoom, offsetX, offsetY, slotFit, borderPad, photoGap,
+    dateCustomText, textColorChoice, textGlow, zoom, offsetX, offsetY, slotFit, borderPad, photoGap,
     photoRadius, showPhotoBorder, dispatch
   ]);
 
@@ -912,6 +972,26 @@ export default function PhotostripEditor() {
             </button>
           ))}
         </div>
+      </div>
+
+      {/* ── Section 5: Text Glow Toggle ── */}
+      <div className="bg-[#FFFDF7] p-3 rounded-xl border-2 border-[#18181B] shadow-[2px_2px_0_#18181B] flex items-center justify-between gap-3">
+        <div>
+          <span className="font-extrabold text-xs text-[#18181B] block">Efek Glow / Halo Teks</span>
+          <span className="text-[10px] text-[#52525B] font-medium block mt-0.5">
+            {textGlow ? "Aktif — efek glow lembut di teks" : "Mati — teks tajam tanpa glow"}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setTextGlow((p) => !p)}
+          className={`btn-tactile-sm px-3 py-1.5 rounded-full text-[11px] font-mono-tech font-extrabold shrink-0 ${
+            textGlow ? "bg-[#169C5B] text-white" : "bg-[#FBF5E6] text-[#52525B]"
+          }`}
+          aria-pressed={textGlow}
+        >
+          {textGlow ? "ON" : "OFF"}
+        </button>
       </div>
     </>
   );

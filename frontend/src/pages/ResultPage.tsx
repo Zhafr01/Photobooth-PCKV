@@ -183,6 +183,80 @@ export default function ResultPage() {
 
   const handlePrint = () => window.print();
 
+  /**
+   * Cetak 4R (10×15 cm / 4×6 inch) — 1200×1800 px @ 300 DPI
+   * Jika strip lebar (landscape atau lebar > 500px): 2 strip berdampingan secara horizontal.
+   * Jika strip sempit (portrait / photostrip vertical): 2 strip berdampingan secara vertikal,
+   * masing-masing mengisi separuh 4R → ideal untuk photostrip 4-foto yang dicetak 2 per lembar.
+   */
+  const handlePrint4R = () => {
+    if (!result) return;
+    const stripDataUrl = `data:image/png;base64,${result}`;
+    const img = new window.Image();
+    img.onload = () => {
+      const SW = img.naturalWidth;   // strip width
+      const SH = img.naturalHeight;  // strip height
+      // 4R canvas = 1200 × 1800 px (landscape or portrait depending on strip)
+      const isWideStrip = SW > SH; // wide frame → landscape strip
+      let CW: number, CH: number;
+      if (isWideStrip) {
+        // Two strips stacked vertically on a 4R portrait sheet
+        CW = 1200;
+        CH = 1800;
+      } else {
+        // Two narrow strips side-by-side on a 4R portrait sheet
+        CW = 1200;
+        CH = 1800;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = CW;
+      canvas.height = CH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, CW, CH);
+
+      if (isWideStrip) {
+        // Wide strip: scale to fit full width, stack 2 vertically
+        const scale = CW / SW;
+        const scaledH = Math.round(SH * scale);
+        const yOffset = Math.round((CH - scaledH * 2) / 2);
+        ctx.drawImage(img, 0, yOffset, CW, scaledH);
+        ctx.drawImage(img, 0, yOffset + scaledH, CW, scaledH);
+      } else {
+        // Narrow strip: 2 strips side-by-side, each half of 4R width
+        const colW = Math.floor(CW / 2);
+        const scale = Math.min(colW / SW, CH / SH);
+        const scaledW = Math.round(SW * scale);
+        const scaledH = Math.round(SH * scale);
+        const xPad = Math.round((colW - scaledW) / 2);
+        const yPad = Math.round((CH - scaledH) / 2);
+        ctx.drawImage(img, xPad, yPad, scaledW, scaledH);
+        ctx.drawImage(img, colW + xPad, yPad, scaledW, scaledH);
+      }
+
+      // Open in new window and trigger print
+      const dataUrl = canvas.toDataURL("image/png");
+      const win = window.open("", "_blank");
+      if (!win) return;
+      win.document.write(`<!DOCTYPE html><html><head>
+        <title>Cetak 4R – Instant Photo</title>
+        <style>
+          @page { size: 4in 6in; margin: 0; }
+          * { margin: 0; padding: 0; box-sizing: border-box; }
+          body { background: white; display: flex; align-items: center; justify-content: center;
+                 width: 4in; height: 6in; overflow: hidden; }
+          img { width: 4in; height: 6in; object-fit: contain; display: block; }
+        </style>
+      </head><body>
+        <img src="${dataUrl}" />
+        <script>window.onload = function(){ window.print(); window.onafterprint = function(){ window.close(); }; }<\/script>
+      </body></html>`);
+      win.document.close();
+    };
+    img.src = stripDataUrl;
+  };
+
   const handleNewSession = () => {
     dispatch({ type: "RESET" });
     navigate("/");
@@ -451,6 +525,15 @@ export default function ResultPage() {
         >
           <Printer size={16} /> Cetak Langsung (Print)
         </button>
+
+        {result && (
+          <button
+            onClick={handlePrint4R}
+            className="btn-tactile-sm flex items-center gap-2 px-5 py-2.5 bg-[#169C5B] hover:bg-[#117A47] text-white rounded-full text-xs font-bold"
+          >
+            <Printer size={16} /> Cetak 4R (2 Strip)
+          </button>
+        )}
 
         <button
           onClick={() => navigate("/photostrip")}

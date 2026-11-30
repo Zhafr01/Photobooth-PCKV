@@ -12,19 +12,20 @@ from PIL import Image, ImageFilter
 # ---------------------------------------------------------------------------
 def vignette(img: np.ndarray, params: dict) -> np.ndarray:
     """
-    M = exp(-(dx^2 + dy^2) / (2*sigma^2)) normalised to [0,1] from centre.
-    result = img * M
+    M = exp(-r_norm^2 / (2*sigma^2)) where r_norm is distance normalised to [0,1] at corners.
+    Keeps center subject well-lit while smoothly darkening outer corners.
     """
-    sigma = float(params.get("sigma", 0.5))
+    sigma = max(0.05, float(params.get("sigma", 0.5)))
     H, W = img.shape[:2]
 
-    # Normalised coordinates [-1, 1]
     xs = np.linspace(-1, 1, H)
     ys = np.linspace(-1, 1, W)
     dx, dy = np.meshgrid(xs, ys, indexing="ij")
+    r2 = (dx ** 2 + dy ** 2) / 2.0  # 0 at center, 1.0 at corners
 
-    M = np.exp(-(dx ** 2 + dy ** 2) / (2.0 * sigma ** 2))
-    M = M / M.max()  # normalise to [0,1]
+    sigma_eff = sigma * 1.25
+    M = np.exp(-r2 / (2.0 * sigma_eff ** 2))
+    M = M / M.max()
 
     result = img.astype(np.float64) * M[..., np.newaxis]
     return np.clip(result, 0, 255).astype(np.uint8)
@@ -58,28 +59,37 @@ def double_exposure(img: np.ndarray, params: dict) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# 17. Low-light denoise (averaging)
+# 17. Low-light denoise (edge-preserving spatial averaging)
 # ---------------------------------------------------------------------------
 def low_light_denoise(img: np.ndarray, params: dict) -> np.ndarray:
     """
-    Add Gaussian noise to n_frames copies, then average.
-    Simulates multi-frame averaging denoising.
+    Edge-preserving spatial denoising scaled by n_frames and noise_std threshold,
+    smoothing low-light grain while keeping subject edges sharp.
     """
-    n_frames = int(params.get("n_frames", 4))
-    noise_std = float(params.get("noise_std", 20))
-    n_frames = max(1, n_frames)
+    n_frames = max(1, int(params.get("n_frames", 4)))
+    noise_std = max(1.0, float(params.get("noise_std", 20)))
 
-    rng = np.random.default_rng(seed=0)
     img_f = img.astype(np.float64)
-    accumulator = np.zeros_like(img_f)
+    H, W, _ = img_f.shape
+    padded = np.pad(img_f, ((1, 1), (1, 1), (0, 0)), mode="reflect")
 
-    for _ in range(n_frames):
-        noise = rng.normal(0, noise_std, size=img_f.shape)
-        frame = img_f + noise
-        accumulator += frame
+    # Vectorized 3x3 range-weighted (bilateral) kernel so edges stay crisp while flat noise smooths
+    sigma_r2 = 2.0 * (noise_std * 1.5) ** 2
+    blend = min(1.0, 0.35 + (n_frames / 10.0) * 0.65)
 
-    averaged = accumulator / n_frames
-    return np.clip(np.round(averaged), 0, 255).astype(np.uint8)
+    acc = np.zeros_like(img_f)
+    w_sum = np.zeros((H, W, 1), dtype=np.float64)
+    for dy in range(3):
+        for dx in range(3):
+            neighbor = padded[dy:dy + H, dx:dx + W]
+            diff2 = np.sum((neighbor - img_f) ** 2, axis=-1, keepdims=True) / 3.0
+            weight = np.exp(-diff2 / max(1.0, sigma_r2))
+            acc += neighbor * weight
+            w_sum += weight
+
+    denoised = acc / np.maximum(w_sum, 1e-6)
+    out = blend * denoised + (1.0 - blend) * img_f
+    return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +116,7 @@ def _make_mask(shape_name: str, H: int, W: int) -> np.ndarray:
 
     if shape_name == "circle":
         mask = (dx ** 2 + dy ** 2 <= 1.0).astype(np.float64)
-    elif shape_name == "square":
+    elif shape_name in ("square", "rect"):
         mask = ((np.abs(dx) <= 0.85) & (np.abs(dy) <= 0.85)).astype(np.float64)
     elif shape_name == "heart":
         # Heart curve approximation
