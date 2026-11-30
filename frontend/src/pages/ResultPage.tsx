@@ -237,9 +237,8 @@ export default function ResultPage() {
         ctx.drawImage(img, xPad, yPad, scaledW, scaledH);
       }
 
-      const pageSizeCss = isLandscapeSheet ? "6in 4in landscape" : "4in 6in portrait";
-      const pageW = isLandscapeSheet ? "6in" : "4in";
-      const pageH = isLandscapeSheet ? "4in" : "6in";
+      // CSS Paged Media spec forbids mixing explicit <length> <length> with 'portrait'/'landscape' keywords!
+      const pageSizeCss = isLandscapeSheet ? "6in 4in" : "4in 6in";
 
       const dataUrl = canvas.toDataURL("image/png");
       const win = window.open("", "_blank");
@@ -247,11 +246,23 @@ export default function ResultPage() {
       win.document.write(`<!DOCTYPE html><html><head>
         <title>Cetak 4R – Instant Photo</title>
         <style>
-          @page { size: ${pageSizeCss}; margin: 0mm; }
+          @page { size: ${pageSizeCss}; margin: 0; }
           * { margin: 0; padding: 0; box-sizing: border-box; }
-          html, body { background: white; width: ${pageW}; height: ${pageH}; overflow: hidden; }
-          body { display: flex; align-items: center; justify-content: center; }
-          img { width: 100%; height: 100%; object-fit: contain; display: block; }
+          html, body {
+            background: white;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+          }
+          img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+          }
         </style>
       </head><body>
         <img src="${dataUrl}" />
