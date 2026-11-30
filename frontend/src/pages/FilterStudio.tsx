@@ -352,7 +352,7 @@ export default function FilterStudio() {
           onPointerUp={() => setDragging(false)}
           onPointerCancel={() => setDragging(false)}
         >
-          {/* Original — sets the container height */}
+          {/* Original — always visible, sets container height */}
           {originalImage && (
             <img
               src={toDataUrl(originalImage)}
@@ -360,18 +360,15 @@ export default function FilterStudio() {
               className="w-full max-h-[45dvh] lg:max-h-[65vh] object-contain block mx-auto"
             />
           )}
-          {/* Filtered overlay — absolute, same size as original, clipped by divider */}
+          {/* Filtered overlay — exact same size/position as original, clipped from the right.
+              clip-path inset(0 R% 0 0) reveals only the left dividerX fraction. */}
           {filteredImage && originalImage && (
-            <div
-              className="absolute inset-0 overflow-hidden pointer-events-none"
-              style={{ right: `${(1 - dividerX) * 100}%` }}
-            >
-              <img
-                src={toDataUrl(filteredImage)}
-                alt="Filtered"
-                className="absolute inset-0 w-full h-full object-contain"
-              />
-            </div>
+            <img
+              src={toDataUrl(filteredImage)}
+              alt="Filtered"
+              className="absolute top-0 left-0 w-full h-full object-contain pointer-events-none"
+              style={{ clipPath: `inset(0 ${(1 - dividerX) * 100}% 0 0)` }}
+            />
           )}
           {/* Divider handle */}
           <div
