@@ -173,12 +173,17 @@ def capture_photo() -> Dict[str, Any]:
         prev_file = _get_last_captured()
         print(f"  [CAPTURE] lastcaptured sebelum jepret: {prev_file!r}")
 
-        # Trigger hardware shutter (digiCamControl handles live view pause internally)
+        # Pause live view first (same as the version where the Canon shutter fired correctly)
         try:
-            _digicam_get("slc=capture&param1=&param2=", timeout=20.0)
-        except Exception as e:
-            print(f"  [CAPTURE] slc=capture gagal ({e}), mencoba CMD=Capture...")
-            _digicam_get("CMD=Capture", timeout=20.0)
+            _digicam_get("CMD=LiveViewWnd_Hide", timeout=3.0)
+            time.sleep(0.3)
+        except Exception:
+            pass
+
+        # Trigger hardware shutter — CMD=Capture is the command proven to fire the Canon shutter.
+        # (slc=capture replies "OK" on some versions without actually firing, so it is NOT used.)
+        resp = _digicam_get("CMD=Capture", timeout=20.0)
+        print(f"  [CAPTURE] CMD=Capture response: {resp[:120]!r}")
 
         # Wait for a NEW valid filename (ignore '-' which means 'capture in progress')
         new_file = ""
