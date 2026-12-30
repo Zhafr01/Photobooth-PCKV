@@ -246,9 +246,10 @@ export const PUBLIC_APP_URL = "https://zhafr01.github.io/Photobooth-PCKV/";
  * so Render free tier stays fast and responsive.
  */
 async function prepareImageForUpload(rawBase64OrDataUri: string): Promise<string> {
+  const mime = rawBase64OrDataUri.startsWith("/9j/") ? "jpeg" : "png";
   const src = rawBase64OrDataUri.startsWith("data:")
     ? rawBase64OrDataUri
-    : `data:image/png;base64,${rawBase64OrDataUri}`;
+    : `data:image/${mime};base64,${rawBase64OrDataUri}`;
 
   // Always normalize JPEG / huge images into clean <= 1600px PNG so /api/download serves valid PNG bytes
   return new Promise((resolve) => {

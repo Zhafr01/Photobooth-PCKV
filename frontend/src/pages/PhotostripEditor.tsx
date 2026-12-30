@@ -324,10 +324,16 @@ export default function PhotostripEditor() {
       new Promise((res) => {
         const img = new Image();
         img.crossOrigin = "anonymous";
-        const src =
-          srcOrB64.startsWith("data:") || srcOrB64.startsWith("http") || srcOrB64.startsWith("/") || srcOrB64.startsWith(".")
-            ? srcOrB64
-            : `data:image/png;base64,${srcOrB64}`;
+        const isJpegB64 = srcOrB64.startsWith("/9j/");
+        const isUrlPath =
+          !isJpegB64 &&
+          (srcOrB64.startsWith("data:") ||
+            srcOrB64.startsWith("http") ||
+            srcOrB64.startsWith("/") ||
+            srcOrB64.startsWith("."));
+        const src = isUrlPath
+          ? srcOrB64
+          : `data:image/${isJpegB64 ? "jpeg" : "png"};base64,${srcOrB64}`;
         img.onload = () => res(img);
         img.onerror = () => {
           const c = document.createElement("canvas");

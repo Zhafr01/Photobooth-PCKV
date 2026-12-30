@@ -47,17 +47,22 @@ def _digicam_get(params: str = "", path: str = "/", timeout: float = 3.0) -> byt
         return resp.read()
 
 
-def _encode_dslr_jpeg(raw_bytes: bytes, max_dim: int = 2560) -> str:
+def _encode_dslr_jpeg(raw_bytes: bytes, max_dim: int = 2048) -> str:
     if Image is None:
         return base64.b64encode(raw_bytes).decode("ascii")
     with Image.open(io.BytesIO(raw_bytes)) as img:
+        # draft() lets libjpeg decode directly at 1/2, 1/4 scale -> much faster for 18-24MP files
+        try:
+            img.draft("RGB", (max_dim, max_dim))
+        except Exception:
+            pass
         rgb_img = img.convert("RGB")
         if max(rgb_img.size) > max_dim:
             scale = max_dim / max(rgb_img.size)
             new_size = (int(rgb_img.width * scale), int(rgb_img.height * scale))
-            rgb_img = rgb_img.resize(new_size, Image.Resampling.LANCZOS)
+            rgb_img = rgb_img.resize(new_size, Image.Resampling.BILINEAR)
         buf = io.BytesIO()
-        rgb_img.save(buf, format="JPEG", quality=95)
+        rgb_img.save(buf, format="JPEG", quality=90)
         return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -80,6 +85,10 @@ def detect_camera() -> Dict[str, Any]:
             if any(k in lower for k in ("canon", "eos", "rebel"))
             else ("sony" if any(k in lower for k in ("sony", "ilce")) else ("nikon" if "nikon" in lower else "dslr"))
         )
+        # digiCamControl sometimes lists cameras by serial number only (e.g. "172073073105")
+        if model.replace(" ", "").isdigit():
+            model = "Canon DSLR"
+            brand = "canon"
         return {
             "connected": True,
             "model": model,
@@ -164,61 +173,154 @@ def _load_captured_image(name: str) -> bytes:
     raise RuntimeError("; ".join(errors[-3:]) or "file tidak bisa dibaca")
 
 
+_IMG_EXTS = (".jpg", ".jpeg")
+
+
+def _get_session_folders() -> list:
+    """Folders where digiCamControl stores captured photos on this PC."""
+    folders = []
+    try:
+        raw = _digicam_get(path="/session.json", timeout=2.0).decode("utf-8", errors="ignore")
+        obj = json.loads(raw)
+        for key in ("Folder", "folder", "SessionFolder"):
+            val = obj.get(key) if isinstance(obj, dict) else None
+            if val and isinstance(val, str):
+                folders.append(val)
+    except Exception:
+        pass
+    home = os.path.expanduser("~")
+    for cand in (
+        os.path.join(home, "Pictures", "digiCamControl"),
+        os.path.join(home, "OneDrive", "Pictures", "digiCamControl"),
+        os.path.join(home, "Pictures"),
+    ):
+        if cand not in folders:
+            folders.append(cand)
+    return [f for f in folders if os.path.isdir(f)]
+
+
+def _snapshot_images(folders: list, max_depth: int = 3) -> Dict[str, float]:
+    """Return {path: mtime} for every JPEG in the given folders (limited recursion)."""
+    snap: Dict[str, float] = {}
+    for root_folder in folders:
+        base_depth = root_folder.rstrip("\\/").count(os.sep)
+        for root, dirs, files in os.walk(root_folder):
+            if root.count(os.sep) - base_depth >= max_depth:
+                dirs[:] = []
+            for fn in files:
+                if fn.lower().endswith(_IMG_EXTS):
+                    p = os.path.join(root, fn)
+                    try:
+                        snap[p] = os.path.getmtime(p)
+                    except OSError:
+                        pass
+    return snap
+
+
+def _read_complete_jpeg(path: str) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data.startswith(b"\xff\xd8") and data.rstrip(b"\x00").endswith(b"\xff\xd9"):
+            return data
+    except OSError:
+        pass
+    return None
+
+
+def _try_set_transfer_to_pc() -> None:
+    """Best-effort: ask digiCamControl to transfer captures to the PC."""
+    for val in ("Save to PC only", "Save_to_PC_only"):
+        try:
+            _digicam_get(f"slc=set&param1=transfer&param2={urllib.parse.quote(val)}", timeout=2.0)
+        except Exception:
+            pass
+
+
 def capture_photo() -> Dict[str, Any]:
     if not _capture_lock.acquire(blocking=False):
         return {"success": False, "error": "DSLR sedang sibuk menjepret foto"}
 
     _capture_event.set()
+    t0 = time.time()
     try:
         prev_file = _get_last_captured()
-        print(f"  [CAPTURE] lastcaptured sebelum jepret: {prev_file!r}")
+        folders = _get_session_folders()
+        before = _snapshot_images(folders)
+        print(f"  [CAPTURE] folder dipantau: {folders} | lastcaptured: {prev_file!r}")
 
-        # Pause live view first (same as the version where the Canon shutter fired correctly)
+        # Pause live view (same as the version where the Canon shutter fired correctly)
         try:
             _digicam_get("CMD=LiveViewWnd_Hide", timeout=3.0)
-            time.sleep(0.3)
+            time.sleep(0.1)
         except Exception:
             pass
 
-        # Trigger hardware shutter — CMD=Capture is the command proven to fire the Canon shutter.
-        # (slc=capture replies "OK" on some versions without actually firing, so it is NOT used.)
-        resp = _digicam_get("CMD=Capture", timeout=20.0)
-        print(f"  [CAPTURE] CMD=Capture response: {resp[:120]!r}")
+        # Fire the shutter in a background thread so we can start watching for the file immediately.
+        # CMD=Capture is the command proven to fire the Canon shutter.
+        def _fire():
+            try:
+                resp = _digicam_get("CMD=Capture", timeout=20.0)
+                print(f"  [CAPTURE] CMD=Capture response: {resp[:80]!r}")
+            except Exception as e:
+                print(f"  [CAPTURE] CMD=Capture error: {e}")
 
-        # Wait for a NEW valid filename (ignore '-' which means 'capture in progress')
-        new_file = ""
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
-            time.sleep(0.3)
-            cur = _get_last_captured()
-            if _is_valid_capture_name(cur) and cur != prev_file:
-                new_file = cur
-                break
+        threading.Thread(target=_fire, daemon=True).start()
 
-        print(f"  [CAPTURE] file baru: {new_file!r}")
-        if not new_file:
+        # Watch for the new photo: (1) new JPEG on disk, (2) lastcaptured change
+        img_bytes: Optional[bytes] = None
+        found = ""
+        deadline = time.time() + 15.0
+        last_lc_check = 0.0
+        while time.time() < deadline and img_bytes is None:
+            time.sleep(0.1)
+
+            # 1. New file in session folder(s)
+            if folders:
+                now_snap = _snapshot_images(folders)
+                new_paths = [p for p, m in now_snap.items() if p not in before or m > before[p] + 0.01]
+                for p in sorted(new_paths, key=lambda x: now_snap[x], reverse=True):
+                    data = _read_complete_jpeg(p)
+                    if data:
+                        img_bytes, found = data, p
+                        break
+                if img_bytes:
+                    break
+
+            # 2. lastcaptured (checked every 0.5s to keep the webserver light)
+            if time.time() - last_lc_check > 0.5:
+                last_lc_check = time.time()
+                cur = _get_last_captured()
+                if _is_valid_capture_name(cur) and cur != prev_file:
+                    try:
+                        img_bytes, found = _load_captured_image(cur), cur
+                    except Exception as e:
+                        print(f"  [CAPTURE] gagal baca {cur!r}: {e}")
+
+        print(f"  [CAPTURE] file baru: {found!r} ({time.time() - t0:.1f}s)")
+        if not img_bytes:
             return {
                 "success": False,
                 "error": (
-                    "Kamera tidak mengembalikan file foto baru. Pastikan SD card terpasang, lensa mode MF, "
-                    "dan di digiCamControl opsi transfer foto ke PC aktif."
+                    "Foto tidak masuk ke PC. Di digiCamControl set 'Transfer' ke 'Save to PC only' "
+                    "(atau 'Save to PC and camera'), lalu coba lagi."
                 ),
             }
 
-        time.sleep(0.4)  # give digiCamControl a moment to finish writing the file
-        img_bytes = _load_captured_image(new_file)
         b64_str = _encode_dslr_jpeg(img_bytes)
-        print(f"  [CAPTURE] sukses ({len(img_bytes) // 1024} KB)")
+        print(f"  [CAPTURE] sukses ({len(img_bytes) // 1024} KB, total {time.time() - t0:.1f}s)")
         return {"success": True, "image": b64_str}
     except Exception as e:
         print(f"  [CAPTURE] ERROR: {e}")
         return {"success": False, "error": f"digiCamControl capture gagal: {e}"}
     finally:
-        # Resume live view automatically
-        try:
-            _digicam_get("CMD=LiveViewWnd_Show", timeout=3.0)
-        except Exception:
-            pass
+        # Resume live view in background so the captured photo returns to the browser immediately
+        def _resume_lv():
+            try:
+                _digicam_get("CMD=LiveViewWnd_Show", timeout=3.0)
+            except Exception:
+                pass
+        threading.Thread(target=_resume_lv, daemon=True).start()
         _capture_event.clear()
         _capture_lock.release()
 
@@ -307,7 +409,12 @@ class DSLRBridgeHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/dslr/debug":
-            self._send_json({"digicam_url": DIGICAM_URL, "camera": detect_camera(), "lastcaptured": _get_last_captured()})
+            self._send_json({
+                "digicam_url": DIGICAM_URL,
+                "camera": detect_camera(),
+                "lastcaptured": _get_last_captured(),
+                "session_folders": _get_session_folders(),
+            })
             return
 
         if route == "/api/dslr/preview":
@@ -392,6 +499,7 @@ def main() -> None:
     print("========================================================")
     print("")
     _ensure_digicam_running()
+    _try_set_transfer_to_pc()
     print("")
     print("  Checklist Kamera Canon:")
     print("   * Kabel USB Type-B tersambung ke laptop")
