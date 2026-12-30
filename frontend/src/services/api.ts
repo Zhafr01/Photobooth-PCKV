@@ -184,15 +184,27 @@ export const getAnalysis = async (image: string): Promise<AnalysisResponse> => {
   };
 };
 
+export const DSLR_BRIDGE_URL = "http://127.0.0.1:8000";
+
+export function getDslrPreviewUrl(): string {
+  return `${DSLR_BRIDGE_URL}/api/dslr/preview`;
+}
+
 /**
- * Check if a hardware DSLR (e.g. Sony A6000) is connected via USB.
+ * Check if a hardware DSLR (e.g. Sony A6000 or Canon EOS) is connected via USB.
  * NOTE: Always points to local machine (127.0.0.1:8000) where USB cable is physically plugged in!
  */
-export const checkDslrStatus = async (): Promise<{ connected: boolean; model?: string }> => {
+export const checkDslrStatus = async (): Promise<{
+  connected: boolean;
+  model?: string;
+  brand?: string;
+  backend?: string;
+  preview_supported?: boolean;
+}> => {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(`http://127.0.0.1:8000/api/dslr/status`, { signal: controller.signal });
+    const res = await fetch(`${DSLR_BRIDGE_URL}/api/dslr/status`, { signal: controller.signal });
     clearTimeout(timeoutId);
     if (res.ok) {
       return await res.json();
@@ -210,9 +222,9 @@ export const checkDslrStatus = async (): Promise<{ connected: boolean; model?: s
 export const captureDslrPhoto = async (): Promise<{ success: boolean; image?: string; error?: string }> => {
   try {
     const controller = new AbortController();
-    // Shutter capture + transfer takes ~2-5s
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
-    const res = await fetch(`http://127.0.0.1:8000/api/dslr/capture`, {
+    // Shutter capture + transfer takes ~2-10s (live view pause + mirror slap + download)
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const res = await fetch(`${DSLR_BRIDGE_URL}/api/dslr/capture`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,

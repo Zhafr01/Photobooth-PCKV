@@ -13,7 +13,7 @@ import Peer, { type DataConnection } from "peerjs";
 import { usePhotobooth } from "../store/photoboothStore";
 import { faceTracker, type FaceBox } from "../services/faceTracker";
 import { FRAME_THEMES, resolveThemeImageUrl, type FrameTheme } from "../constants/frameThemes";
-import { checkDslrStatus, captureDslrPhoto } from "../services/api";
+import { checkDslrStatus, captureDslrPhoto, getDslrPreviewUrl } from "../services/api";
 import QrDownloadModal from "../components/QrDownloadModal";
 import CustomFrameModal from "../components/CustomFrameModal";
 
@@ -395,11 +395,16 @@ export default function CameraPage() {
   const [faceTrackerReady, setFaceTrackerReady] = useState(false);
   const [faceTrackerLoading, setFaceTrackerLoading] = useState(false);
 
-  // Hybrid DSLR Mode (Sony A6000 hardware shutter trigger via USB)
+  // Hybrid DSLR Mode (Sony A6000 / Canon EOS live preview + hardware shutter trigger via USB)
   const [dslrConnected, setDslrConnected] = useState(false);
   const [dslrModel, setDslrModel] = useState<string>("");
+  const [dslrPreviewSupported, setDslrPreviewSupported] = useState(false);
+  const [dslrPreviewFailed, setDslrPreviewFailed] = useState(false);
+  const [dslrPreviewKey, setDslrPreviewKey] = useState(0);
   const [hybridMode, setHybridMode] = useState(true); // default true when camera connected
   const [isCapturingDslr, setIsCapturingDslr] = useState(false);
+
+  const dslrPreviewActive = dslrConnected && hybridMode && dslrPreviewSupported && !dslrPreviewFailed && !phoneConnected;
 
   // Periodic polling for DSLR USB connection
   useEffect(() => {
@@ -410,8 +415,15 @@ export default function CameraPage() {
         if (!mounted) return;
         setDslrConnected(res.connected);
         if (res.model) setDslrModel(res.model);
+        setDslrPreviewSupported(Boolean(res.connected && res.preview_supported));
+        if (res.connected) {
+          setDslrPreviewFailed(false);
+        }
       } catch {
-        if (mounted) setDslrConnected(false);
+        if (mounted) {
+          setDslrConnected(false);
+          setDslrPreviewSupported(false);
+        }
       }
     };
     pollDslr();
@@ -1166,6 +1178,7 @@ export default function CameraPage() {
         console.warn("DSLR capture threw error, falling back to webcam canvas:", err);
       }
       setIsCapturingDslr(false);
+      setDslrPreviewKey((k) => k + 1);
     }
 
     const b64 = captureCurrentFrameBase64();
@@ -1398,7 +1411,7 @@ export default function CameraPage() {
       className="relative w-full bg-[#121215] overflow-hidden"
       style={{ height: "calc(100dvh - 56px)" }}
     >
-      {/* ── Video Viewfinder (hidden visually when live render canvas active, still needed for MediaPipe) ── */}
+      {/* ── Video Viewfinder (hidden visually when live render canvas or DSLR live preview active) ── */}
       <video
         ref={videoRef}
         playsInline
@@ -1408,11 +1421,29 @@ export default function CameraPage() {
         style={{
           ...viewportStyle,
           filter: videoCssFilter,
-          // When face filter or canvas color filter active: hide video visually, show render canvas instead
-          opacity: showLiveCanvas ? 0 : 1,
+          // When face filter, canvas color filter, or DSLR MJPEG preview is active: hide webcam video
+          opacity: showLiveCanvas || dslrPreviewActive ? 0 : 1,
           pointerEvents: "none",
         }}
       />
+
+      {/* ── Direct DSLR USB Live Preview (MJPEG from local bridge: digiCamControl / gphoto2) ── */}
+      {dslrPreviewActive && !isCapturingDslr && (
+        <img
+          key={dslrPreviewKey}
+          src={`${getDslrPreviewUrl()}?t=${dslrPreviewKey}`}
+          alt={dslrModel || "DSLR Live Preview"}
+          crossOrigin="anonymous"
+          onError={() => setDslrPreviewFailed(true)}
+          className="absolute transition-all duration-200 object-cover select-none"
+          style={{
+            ...viewportStyle,
+            filter: videoCssFilter,
+            zIndex: 7,
+            pointerEvents: "none",
+          }}
+        />
+      )}
 
       {/* ── Live Filter Render Canvas (replaces video when face or pixel canvas filter active) ── */}
       {/* Canvas does NOT support objectFit — we use same style as video so it overlaps exactly */}
@@ -1521,8 +1552,8 @@ export default function CameraPage() {
         )}
       </AnimatePresence>
 
-      {/* Error Fallback */}
-      {cameraError && (
+      {/* Error Fallback (skip if DSLR USB live preview is active) */}
+      {cameraError && !dslrPreviewActive && (
         <div className="absolute inset-0 flex flex-col items-center justify-center paper-grid bg-[#FBF5E6]/95 z-20 gap-4 text-center p-6">
           <div className="w-16 h-16 rounded-2xl bg-[#F7E9C6] border-2 border-[#18181B] shadow-[3px_3px_0_#18181B] flex items-center justify-center">
             <Camera size={32} className="text-[#18181B]" />
