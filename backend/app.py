@@ -514,7 +514,14 @@ def dslr_preview():
 
 
 def _capture_via_digicam() -> Dict[str, Any]:
-    """Trigger full-res shutter capture via digiCamControl HTTP server on Windows."""
+    """Trigger full-res shutter capture via digiCamControl (shared logic with dslr_bridge.py)."""
+    import dslr_bridge
+    dslr_bridge.DIGICAM_URL = DIGICAM_URL
+    return dslr_bridge.capture_photo()
+
+
+def _capture_via_digicam_legacy() -> Dict[str, Any]:
+    """Old implementation (kept for reference, unused)."""
     try:
         prev_file = ""
         try:

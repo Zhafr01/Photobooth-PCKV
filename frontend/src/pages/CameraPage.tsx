@@ -403,6 +403,8 @@ export default function CameraPage() {
   const [dslrPreviewKey, setDslrPreviewKey] = useState(0);
   const [hybridMode, setHybridMode] = useState(true); // default true when camera connected
   const [isCapturingDslr, setIsCapturingDslr] = useState(false);
+  const [dslrError, setDslrError] = useState<string | null>(null);
+  const dslrImgRef = useRef<HTMLImageElement>(null);
 
   const dslrPreviewActive = dslrConnected && hybridMode && dslrPreviewSupported && !dslrPreviewFailed && !phoneConnected;
 
@@ -1129,6 +1131,24 @@ export default function CameraPage() {
     return canvas.toDataURL("image/png", 1.0).split(",")[1];
   }, [fitMode, isMirrored, liveFilter, colorFilter, rotation]);
 
+  /* ── Grab current frame from DSLR MJPEG live view <img> (Canon, never laptop webcam) ── */
+  const grabDslrLiveViewFrame = useCallback((): string | null => {
+    const img = dslrImgRef.current;
+    if (!img || !img.naturalWidth || !img.naturalHeight) return null;
+    try {
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0);
+      return c.toDataURL("image/jpeg", 0.95).split(",")[1];
+    } catch (err) {
+      console.warn("Cannot read DSLR live view frame:", err);
+      return null;
+    }
+  }, []);
+
   /* ── 5. Capture Photo ── */
   const capturePhoto = useCallback(async () => {
     const commitCapturedPhoto = (b64: string, flashMs: number) => {
@@ -1163,28 +1183,43 @@ export default function CameraPage() {
     };
 
     // ── Hybrid Mode: Trigger hardware shutter on Sony A6000 / Canon T5 via USB ──
+    // IMPORTANT: When DSLR is active we NEVER fall back to the laptop webcam.
     if (hybridMode && dslrConnected) {
+      // Snapshot the current Canon live-view frame BEFORE the preview <img> unmounts (used as fallback)
+      const liveViewFallback = grabDslrLiveViewFrame();
       setIsCapturingDslr(true);
+      setDslrError(null);
+      let errMsg = "";
       try {
         const dslrRes = await captureDslrPhoto();
         if (dslrRes.success && dslrRes.image) {
           commitCapturedPhoto(dslrRes.image, 220);
           setIsCapturingDslr(false);
+          setDslrPreviewKey((k) => k + 1);
           return;
-        } else {
-          console.warn("DSLR shutter returned error, falling back to webcam canvas:", dslrRes.error);
         }
+        errMsg = dslrRes.error || "Shutter DSLR gagal";
       } catch (err) {
-        console.warn("DSLR capture threw error, falling back to webcam canvas:", err);
+        errMsg = err instanceof Error ? err.message : String(err);
       }
+      console.warn("DSLR shutter failed:", errMsg);
       setIsCapturingDslr(false);
       setDslrPreviewKey((k) => k + 1);
+
+      if (liveViewFallback) {
+        setDslrError(`Shutter DSLR gagal (${errMsg}). Foto diambil dari live view kamera DSLR.`);
+        commitCapturedPhoto(liveViewFallback, 180);
+      } else {
+        setDslrError(`Shutter DSLR gagal: ${errMsg}`);
+      }
+      setTimeout(() => setDslrError(null), 7000);
+      return;
     }
 
     const b64 = captureCurrentFrameBase64();
     if (!b64) return;
     commitCapturedPhoto(b64, 180);
-  }, [captureCurrentFrameBase64, liveFilter, dispatch, hybridMode, dslrConnected]);
+  }, [captureCurrentFrameBase64, grabDslrLiveViewFrame, liveFilter, dispatch, hybridMode, dslrConnected]);
 
   /* ── 6. Video Recording ── */
   const startRecordingVideo = useCallback(() => {
@@ -1430,6 +1465,7 @@ export default function CameraPage() {
       {/* ── Direct DSLR USB Live Preview (MJPEG from local bridge: digiCamControl / gphoto2) ── */}
       {dslrPreviewActive && !isCapturingDslr && (
         <img
+          ref={dslrImgRef}
           key={dslrPreviewKey}
           src={`${getDslrPreviewUrl()}?t=${dslrPreviewKey}`}
           alt={dslrModel || "DSLR Live Preview"}
@@ -1551,6 +1587,13 @@ export default function CameraPage() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* DSLR shutter error banner */}
+      {dslrError && (
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-40 max-w-[90%] bg-red-600/90 text-white text-xs font-bold px-4 py-2 rounded-xl shadow-lg">
+          {dslrError}
+        </div>
+      )}
 
       {/* Error Fallback (skip if DSLR USB live preview is active) */}
       {cameraError && !dslrPreviewActive && (

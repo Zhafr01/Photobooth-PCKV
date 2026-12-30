@@ -98,52 +98,115 @@ def detect_camera() -> Dict[str, Any]:
         }
 
 
+def _get_last_captured() -> str:
+    """Return digiCamControl's last captured filename/path ('' if none, '-' while capturing)."""
+    try:
+        raw = _digicam_get("slc=get&param1=lastcaptured&param2=", timeout=2.0)
+        val = raw.decode("utf-8", errors="ignore").strip().strip('"')
+        # Some versions wrap response as JSON {"response": "..."}
+        if val.startswith("{"):
+            try:
+                obj = json.loads(val)
+                val = str(obj.get("response") or obj.get("value") or "").strip()
+            except Exception:
+                pass
+        return val
+    except Exception:
+        return ""
+
+
+def _is_valid_capture_name(name: str) -> bool:
+    if not name or name == "-":
+        return False
+    low = name.lower()
+    if "error" in low or "unknown" in low:
+        return False
+    return low.endswith((".jpg", ".jpeg", ".png", ".cr2", ".cr3", ".nef", ".arw")) or "\\" in name or "/" in name
+
+
+def _load_captured_image(name: str) -> bytes:
+    """Load captured photo bytes. Tries local disk (bridge runs on same PC), then digiCamControl HTTP."""
+    errors = []
+    base_name = name.replace("\\", "/").split("/")[-1]
+
+    # 1. Absolute path on this machine (fastest & most reliable)
+    if os.path.isabs(name) or (len(name) > 2 and name[1] == ":"):
+        for _ in range(20):  # wait up to ~4s for the file transfer to finish
+            try:
+                if os.path.exists(name) and os.path.getsize(name) > 0:
+                    with open(name, "rb") as f:
+                        data = f.read()
+                    if data.startswith(b"\xff\xd8") and data.rstrip(b"\x00").endswith(b"\xff\xd9"):
+                        return data
+            except Exception as e:
+                errors.append(f"disk: {e}")
+            time.sleep(0.2)
+
+    # 2. digiCamControl webserver /image/<name>
+    for _ in range(10):
+        try:
+            data = _digicam_get(path=f"/image/{urllib.parse.quote(base_name)}", timeout=15.0)
+            if data.startswith(b"\xff\xd8"):
+                return data
+            errors.append(f"/image/ returned non-JPEG ({len(data)} bytes)")
+        except Exception as e:
+            errors.append(f"/image/: {e}")
+        time.sleep(0.3)
+
+    # 3. Last resort: preview of the last captured photo (still from the DSLR)
+    try:
+        data = _digicam_get(path="/preview.jpg", timeout=10.0)
+        if data.startswith(b"\xff\xd8"):
+            return data
+    except Exception as e:
+        errors.append(f"/preview.jpg: {e}")
+
+    raise RuntimeError("; ".join(errors[-3:]) or "file tidak bisa dibaca")
+
+
 def capture_photo() -> Dict[str, Any]:
     if not _capture_lock.acquire(blocking=False):
         return {"success": False, "error": "DSLR sedang sibuk menjepret foto"}
 
     _capture_event.set()
     try:
-        prev_file = ""
+        prev_file = _get_last_captured()
+        print(f"  [CAPTURE] lastcaptured sebelum jepret: {prev_file!r}")
+
+        # Trigger hardware shutter (digiCamControl handles live view pause internally)
         try:
-            prev_file = _digicam_get("slc=get&param1=lastcaptured", timeout=2.0).decode("utf-8", errors="ignore").strip()
-        except Exception:
-            pass
+            _digicam_get("slc=capture&param1=&param2=", timeout=20.0)
+        except Exception as e:
+            print(f"  [CAPTURE] slc=capture gagal ({e}), mencoba CMD=Capture...")
+            _digicam_get("CMD=Capture", timeout=20.0)
 
-        # Pause live view briefly for reliable Canon mirror slap & shutter
-        try:
-            _digicam_get("CMD=LiveViewWnd_Hide", timeout=2.0)
-            time.sleep(0.15)
-        except Exception:
-            pass
-
-        # Trigger hardware shutter
-        _digicam_get("CMD=Capture", timeout=15.0)
-
-        # Wait for the new photo filename to register (up to 12s)
+        # Wait for a NEW valid filename (ignore '-' which means 'capture in progress')
         new_file = ""
-        deadline = time.time() + 12.0
+        deadline = time.time() + 20.0
         while time.time() < deadline:
-            time.sleep(0.25)
-            try:
-                cur = _digicam_get("slc=get&param1=lastcaptured", timeout=2.0).decode("utf-8", errors="ignore").strip()
-                if cur and cur != prev_file and "error" not in cur.lower():
-                    new_file = cur
-                    break
-            except Exception:
-                continue
+            time.sleep(0.3)
+            cur = _get_last_captured()
+            if _is_valid_capture_name(cur) and cur != prev_file:
+                new_file = cur
+                break
 
+        print(f"  [CAPTURE] file baru: {new_file!r}")
         if not new_file:
             return {
                 "success": False,
-                "error": "Kamera tidak mengembalikan file foto baru. Pastikan SD card terpasang & lensa mode MF.",
+                "error": (
+                    "Kamera tidak mengembalikan file foto baru. Pastikan SD card terpasang, lensa mode MF, "
+                    "dan di digiCamControl opsi transfer foto ke PC aktif."
+                ),
             }
 
-        safe_name = urllib.parse.quote(new_file)
-        img_bytes = _digicam_get(path=f"/image/{safe_name}", timeout=15.0)
+        time.sleep(0.4)  # give digiCamControl a moment to finish writing the file
+        img_bytes = _load_captured_image(new_file)
         b64_str = _encode_dslr_jpeg(img_bytes)
+        print(f"  [CAPTURE] sukses ({len(img_bytes) // 1024} KB)")
         return {"success": True, "image": b64_str}
     except Exception as e:
+        print(f"  [CAPTURE] ERROR: {e}")
         return {"success": False, "error": f"digiCamControl capture gagal: {e}"}
     finally:
         # Resume live view automatically
@@ -236,6 +299,10 @@ class DSLRBridgeHandler(BaseHTTPRequestHandler):
 
         if route == "/api/dslr/status":
             self._send_json(detect_camera())
+            return
+
+        if route == "/api/dslr/debug":
+            self._send_json({"digicam_url": DIGICAM_URL, "camera": detect_camera(), "lastcaptured": _get_last_captured()})
             return
 
         if route == "/api/dslr/preview":
