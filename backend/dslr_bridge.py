@@ -228,13 +228,81 @@ def _read_complete_jpeg(path: str) -> Optional[bytes]:
     return None
 
 
+def _find_remote_cmd_exe() -> Optional[str]:
+    """Find digiCamControl's CameraControlRemoteCmd.exe on Windows."""
+    if sys.platform != "win32":
+        return None
+    for cand in (
+        r"C:\Program Files (x86)\digiCamControl\CameraControlRemoteCmd.exe",
+        r"C:\Program Files\digiCamControl\CameraControlRemoteCmd.exe",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _run_remote_cmd(*cmd_args: str, timeout: float = 15.0) -> Optional[str]:
+    """Run CameraControlRemoteCmd.exe /c <args...> directly against the running digiCamControl."""
+    exe = _find_remote_cmd_exe()
+    if not exe:
+        return None
+    try:
+        res = subprocess.run(
+            [exe, "/c", *cmd_args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = ((res.stdout or "") + " " + (res.stderr or "")).strip()
+        print(f"  [REMOTE] {' '.join(cmd_args)} -> rc={res.returncode} out={out[:160]!r}")
+        return out
+    except Exception as e:
+        print(f"  [REMOTE] {' '.join(cmd_args)} ERROR: {e}")
+        return f"error: {e}"
+
+
 def _try_set_transfer_to_pc() -> None:
     """Best-effort: ask digiCamControl to transfer captures to the PC."""
+    if _find_remote_cmd_exe():
+        _run_remote_cmd("set", "transfer", "Save to PC only", timeout=5.0)
+        return
     for val in ("Save to PC only", "Save_to_PC_only"):
         try:
             _digicam_get(f"slc=set&param1=transfer&param2={urllib.parse.quote(val)}", timeout=2.0)
         except Exception:
             pass
+
+
+def _wait_for_new_photo(
+    folders: list,
+    before: Dict[str, float],
+    prev_file: str,
+    max_wait: float,
+) -> tuple:
+    """Poll session folders + lastcaptured for up to max_wait seconds. Returns (img_bytes, found_path)."""
+    deadline = time.time() + max_wait
+    last_lc_check = 0.0
+    while time.time() < deadline:
+        time.sleep(0.1)
+
+        if folders:
+            now_snap = _snapshot_images(folders)
+            new_paths = [p for p, m in now_snap.items() if p not in before or m > before[p] + 0.01]
+            for p in sorted(new_paths, key=lambda x: now_snap[x], reverse=True):
+                data = _read_complete_jpeg(p)
+                if data:
+                    return data, p
+
+        if time.time() - last_lc_check > 0.5:
+            last_lc_check = time.time()
+            cur = _get_last_captured()
+            if _is_valid_capture_name(cur) and cur != prev_file:
+                try:
+                    return _load_captured_image(cur), cur
+                except Exception as e:
+                    print(f"  [CAPTURE] gagal baca {cur!r}: {e}")
+    return None, ""
 
 
 def capture_photo() -> Dict[str, Any]:
@@ -243,67 +311,63 @@ def capture_photo() -> Dict[str, Any]:
 
     _capture_event.set()
     t0 = time.time()
+    remote_out = ""
+    used_liveview_capture = False
     try:
         prev_file = _get_last_captured()
         folders = _get_session_folders()
         before = _snapshot_images(folders)
-        print(f"  [CAPTURE] folder dipantau: {folders} | lastcaptured: {prev_file!r}")
+        remote_exe = _find_remote_cmd_exe()
+        print(f"  [CAPTURE] folder: {folders} | lastcaptured: {prev_file!r} | remote_exe: {bool(remote_exe)}")
 
-        # Pause live view (same as the version where the Canon shutter fired correctly)
-        try:
-            _digicam_get("CMD=LiveViewWnd_Hide", timeout=3.0)
-            time.sleep(0.1)
-        except Exception:
-            pass
-
-        # Fire the shutter in a background thread so we can start watching for the file immediately.
-        # CMD=Capture is the command proven to fire the Canon shutter.
-        def _fire():
-            try:
-                resp = _digicam_get("CMD=Capture", timeout=20.0)
-                print(f"  [CAPTURE] CMD=Capture response: {resp[:80]!r}")
-            except Exception as e:
-                print(f"  [CAPTURE] CMD=Capture error: {e}")
-
-        threading.Thread(target=_fire, daemon=True).start()
-
-        # Watch for the new photo: (1) new JPEG on disk, (2) lastcaptured change
         img_bytes: Optional[bytes] = None
         found = ""
-        deadline = time.time() + 15.0
-        last_lc_check = 0.0
-        while time.time() < deadline and img_bytes is None:
-            time.sleep(0.1)
 
-            # 1. New file in session folder(s)
-            if folders:
-                now_snap = _snapshot_images(folders)
-                new_paths = [p for p, m in now_snap.items() if p not in before or m > before[p] + 0.01]
-                for p in sorted(new_paths, key=lambda x: now_snap[x], reverse=True):
-                    data = _read_complete_jpeg(p)
-                    if data:
-                        img_bytes, found = data, p
-                        break
-                if img_bytes:
-                    break
+        # Strategy 1 (fastest on Windows): trigger LiveView_Capture directly via CameraControlRemoteCmd.exe
+        # Works while Live View stays open AND does not depend on "Allow interaction via web server".
+        if remote_exe:
+            used_liveview_capture = True
+            def _fire_lv():
+                nonlocal remote_out
+                remote_out = _run_remote_cmd("do", "LiveView_Capture", timeout=15.0) or ""
 
-            # 2. lastcaptured (checked every 0.5s to keep the webserver light)
-            if time.time() - last_lc_check > 0.5:
-                last_lc_check = time.time()
-                cur = _get_last_captured()
-                if _is_valid_capture_name(cur) and cur != prev_file:
+            threading.Thread(target=_fire_lv, daemon=True).start()
+            img_bytes, found = _wait_for_new_photo(folders, before, prev_file, max_wait=5.0)
+
+        # Strategy 2 (fallback): close Live View cleanly, wait 0.8s for Canon mirror, then capturenoaf / CMD=Capture
+        if not img_bytes:
+            used_liveview_capture = False
+            if remote_exe:
+                _run_remote_cmd("do", "LiveViewWnd_Hide", timeout=4.0)
+                time.sleep(0.8)
+                def _fire_noaf():
+                    nonlocal remote_out
+                    remote_out = _run_remote_cmd("capturenoaf", timeout=15.0) or ""
+                threading.Thread(target=_fire_noaf, daemon=True).start()
+            else:
+                try:
+                    _digicam_get("CMD=LiveViewWnd_Hide", timeout=3.0)
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+                def _fire_http():
                     try:
-                        img_bytes, found = _load_captured_image(cur), cur
+                        resp = _digicam_get("CMD=Capture", timeout=20.0)
+                        print(f"  [CAPTURE] CMD=Capture response: {resp[:80]!r}")
                     except Exception as e:
-                        print(f"  [CAPTURE] gagal baca {cur!r}: {e}")
+                        print(f"  [CAPTURE] CMD=Capture error: {e}")
+                threading.Thread(target=_fire_http, daemon=True).start()
+
+            img_bytes, found = _wait_for_new_photo(folders, before, prev_file, max_wait=10.0)
 
         print(f"  [CAPTURE] file baru: {found!r} ({time.time() - t0:.1f}s)")
         if not img_bytes:
+            detail = f" ({remote_out[:100]})" if remote_out else ""
             return {
                 "success": False,
                 "error": (
-                    "Foto tidak masuk ke PC. Di digiCamControl set 'Transfer' ke 'Save to PC only' "
-                    "(atau 'Save to PC and camera'), lalu coba lagi."
+                    f"Foto tidak masuk ke PC{detail}. Pastikan di digiCamControl 'Transfer' = 'Save to PC only', "
+                    "mode kamera bukan Bulb, dan format gambar JPEG (bukan RAW)."
                 ),
             }
 
@@ -314,13 +378,17 @@ def capture_photo() -> Dict[str, Any]:
         print(f"  [CAPTURE] ERROR: {e}")
         return {"success": False, "error": f"digiCamControl capture gagal: {e}"}
     finally:
-        # Resume live view in background so the captured photo returns to the browser immediately
-        def _resume_lv():
-            try:
-                _digicam_get("CMD=LiveViewWnd_Show", timeout=3.0)
-            except Exception:
-                pass
-        threading.Thread(target=_resume_lv, daemon=True).start()
+        # Resume live view in background if we hid it during fallback capture
+        if not used_liveview_capture:
+            def _resume_lv():
+                if _find_remote_cmd_exe():
+                    _run_remote_cmd("do", "LiveViewWnd_Show", timeout=4.0)
+                else:
+                    try:
+                        _digicam_get("CMD=LiveViewWnd_Show", timeout=3.0)
+                    except Exception:
+                        pass
+            threading.Thread(target=_resume_lv, daemon=True).start()
         _capture_event.clear()
         _capture_lock.release()
 
